@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""Сверщик прогона агента на правилах, без модели.
+
+  verify.py <каталог прогона> [--task <задание.md>] [--mark]   (--mark - отметки действий в базе успешности)
+
+Берёт steps.jsonl и verdicts.jsonl прогона. По каждому пункту:
+- шаги действий плагинов сверяет сверка этого действия; чего по пункту не сделано - проверки required;
+- строка пункта «Сверка: <условие>; <условие>; …» (модель её не видит) - условия:
+    возврат BACK|Назад → <экран>   по порядку: N-й возврат (ui key BACK / ui tap «Назад», после
+                                   которого в журнале шага есть pop) - pop с prev: <экран>
+                                   (корень - «/»); число возвратов = числу условий
+    look «<часть вопроса>» = yes|no  все шаги look с таким вопросом (без учёта регистра) дали этот
+                                   ответ, и такой шаг есть; при условиях возврата - только look после
+                                   первого возврата на последний экран из них
+    pop корневого маршрута («pop /») возвратом не считается - «частично»
+    возврат на экран T (не «/»): T должен открываться в эпизоде (push T) до возврата, иначе «частично»;
+    pop самого T - не возврат на него, «частично»
+    человек: <что проверить>       правилами не проверяется - пункт не выше «частично»
+    остальные условия - из плагинов
+  Переходы после ui key/tap пишет в шаг обвязка (поле nav), не модель.
+Итог попытки (эпизода): подтверждено (все правила ok, агент pass), fail по правилам (wrong), иное поведение
+(other), сомнительно (weak), частично (partial), расхождение (правила ok, агент не pass), не выполнено.
+Старшинство: fail > иное > сомнительно > частично.
+Итог пункта по попыткам (эпизоды «5», «5-2», «5-3»): принято - есть «подтверждено» и нет «fail по правилам»;
+дефект - «fail по правилам» не меньше двух раз и нет «подтверждено»; поведение не из задания - «иное поведение»
+не меньше двух раз, нет «подтверждено» и «fail»; иначе не решено.
+Вердикт агента - только одно из данных. Вывод: verify.md в каталоге прогона и сводка в stdout.
+"""
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tapverdict import config, plugins  # noqa: E402
+from tapverdict.plugins import REG  # noqa: E402
+
+CORE = Path(__file__).resolve().parents[1]
+STATS = Path(__file__).resolve().parent / "stats.py"
+OCR_BIN = CORE / "emu" / "vision_ocr"
+
+
+def load_jsonl(p):
+    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+
+
+def parse_task(path):
+    text = Path(path).read_text()
+    items = {}
+    for block in re.split(r"^## ", text, flags=re.M)[1:]:
+        head, _, body = block.partition("\n")
+        m = re.match(r"Пункт (\w+):\s*(.+)", head)
+        if m:
+            sv = re.search(r"^Сверка:\s*(.+)$", body, re.M)
+            clauses = [c.strip() for c in sv.group(1).split(";") if c.strip()] if sv else []
+            items[m.group(1)] = {"name": m.group(2).strip(), "body": body, "clauses": clauses}
+    return items
+
+
+def bare(route):
+    """Имя маршрута без параметров типа: «ModalBottomSheetRoute<void>» → «ModalBottomSheetRoute»."""
+    return re.sub(r"<.*>$", "", route)
+
+
+BACK_RE = re.compile(r"возврат (BACK|Назад) → (\S+)$")
+
+
+LOOK_RE = re.compile(r"look «([^»]+)» = (yes|no)$")
+
+
+# вопросы look с детерминированным ответом: ответ глаз - данные рядом, решает признак шага
+# вопросы look с детерминированным ответом: ответ глаз - данные рядом, решает признак шага
+def det_keyboard(step, run):
+    v = step.get("ime_shown")
+    return None if v is None else ("yes" if v else "no"), "mInputShown"
+
+
+DET_LOOK = (("клавиатур", det_keyboard),)
+
+
+def load_dump(run, step, kind=""):
+    """{"w", "h", "nodes": [{label, cls, click, x0, y0, x1, y1}]} или None (прогон до этапа 1, дамп не снят)."""
+    shots = [x for x in step.get("shots", []) if kind in x]
+    if not run or not shots:
+        return None
+    p = Path(run) / shots[0]
+    p = p.with_name(p.stem + ".ui.json")
+    try:
+        d = json.loads(p.read_text())
+        return d if d.get("nodes") else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _norm(s):
+    return " ".join(s.replace("\xa0", " ").split()).casefold()
+
+
+def shot_ocr(run, step, kind=""):
+    """Текст снимка этого шага (vision_ocr); нет снимка или OCR - пусто."""
+    shots = [x for x in step.get("shots", []) if kind in x]
+    if not run or not shots:
+        return ""
+    png = Path(run) / shots[0]
+    cached = png.with_name(png.stem + ".ocr.txt")  # кэш: пересверка без vision_ocr (в песочнице он не работает)
+    if cached.exists():
+        return cached.read_text()
+    if not OCR_BIN.exists():
+        return ""
+    try:
+        r = subprocess.run([str(OCR_BIN), str(png)], capture_output=True, text=True, timeout=60)
+        text = "\n".join(x["text"] for x in json.loads(r.stdout)["lines"])
+    except Exception:  # noqa: BLE001
+        return ""
+    if text:
+        cached.write_text(text)
+    return text
+
+
+RANK = {"wrong": 0, "other": 1, "weak": 2, "partial": 3, "ok": 4}
+
+
+def worst(*sts):
+    return min(sts, key=RANK.get)
+
+
+def _clause(c):
+    """(функция, match) условия плагина или None."""
+    for regex, fn in REG.clauses:
+        m = re.fullmatch(regex, c)
+        if m:
+            return fn, m
+    return None
+
+
+def check_clauses(ep, clauses, run=None, cache=None):
+    """[(статус, текст)] по условиям строки «Сверка:»."""
+    res = []
+    backs = []  # (шаг, тип, nav) - действия возврата, после которых был pop
+    nopop = []  # (шаг, тип) - нажатие возврата без pop
+    for s in ep:
+        if s["tool"] != "ui" or "nav" not in s:
+            continue
+        a = s["args"]
+        kind = "BACK" if a.get("action") == "key" and str(a.get("arg", "")).upper() == "BACK" else \
+            "Назад" if a.get("action") == "tap" and "назад" in str(a.get("arg", "")).lower() else None
+        # pop корневого маршрута («pop /») - лишний BACK агента на главной, не возврат с экрана
+        pops = [n for n in s["nav"] if ": pop " in n and ": pop / " not in n]
+        if kind and any(": pop / " in n for n in s["nav"]):
+            res.append(("partial", f"шаг {s['step']}: {kind} снял корневой маршрут (pop /) - лишнее нажатие агента"))
+        if kind and pops:
+            backs.append((s["step"], kind, pops[0]))
+        elif kind and not any(": pop / " in n for n in s["nav"]):
+            nopop.append((s["step"], kind, len(backs)))
+    has_nav = any("nav" in s for s in ep if s["tool"] == "ui")
+    want = [BACK_RE.match(c) for c in clauses if c.startswith("возврат")]
+    if want:
+        if not has_nav:
+            res.append(("partial", "возвраты: в шагах ui нет поля nav (прогон до 03.12) - не сверить"))
+        else:
+            order = {s["step"]: i for i, s in enumerate(ep)}
+            pushes = [(order[s["step"]], n) for s in ep if s["tool"] == "ui" for n in s.get("nav", []) if ": push " in n]
+            # экран, открытый действием плагина, - тоже push для предусловия
+            for s in ep:
+                for fn in REG.pushes:
+                    route = fn(s)
+                    if route:
+                        pushes.append((order[s["step"]], f"Nav[{s['tool']}]: push {route} "))
+            for i, m in enumerate(want):
+                if m is None:
+                    res.append(("partial", "условие возврата не разобрано"))
+                    continue
+                target = m.group(2)
+                # pop самого экрана цели («pop <он сам>») - агент ушёл с него, а не вернулся на него
+                gone = [b for b in backs if bare(re.search(r": pop (\S+)", b[2]).group(1)) == target]
+                for b in gone:
+                    res.append(("partial", f"шаг {b[0]}: {b[1]} закрыл сам экран цели ({target}) - не возврат на него"))
+                backs = [b for b in backs if b not in gone]
+                if i < len(backs) and target != "/":
+                    # предусловие: экран цели открывался в эпизоде до возврата; иначе агент начал не с того экрана
+                    before = [n for o, n in pushes if o < order[backs[i][0]] and bare(n.split(": push ", 1)[1].split()[0]) == target]
+                    if not before:
+                        res.append(("partial", f"возврат {i + 1}: экран {target} до шага {backs[i][0]} не открывался "
+                                               "(нет push в ui-шагах) - предусловие не выполнено, часть не засчитана"))
+                        continue
+                if i >= len(backs):
+                    # нажатие нужного типа без pop после последнего засчитанного возврата - дефект,
+                    # нажатия нет - агент не дошёл до этой части (частично, повтор)
+                    miss = [st for st, k, after in nopop if k == m.group(1) and after >= len(backs)]
+                    if miss:
+                        res.append(("wrong", f"возврат {i + 1} ({m.group(1)} → {m.group(2)}): шаг {miss[0]} - нажатие без pop"))
+                    else:
+                        res.append(("partial", f"возврат {i + 1} ({m.group(1)} → {m.group(2)}): нажатия нет - часть не выполнена"))
+                    continue
+                step, kind, pop = backs[i]
+                prev = bare(re.search(r"\(prev: ([^)]*)\)", pop).group(1))
+                ok = kind == m.group(1) and prev == m.group(2)
+                res.append(("ok" if ok else "wrong", f"возврат {i + 1}: шаг {step} {kind} → `{pop}` (ждали {m.group(1)} → {m.group(2)})"))
+            if len(backs) > len(want):
+                res.append(("partial", f"лишние возвраты с pop: {', '.join(b[0] for b in backs[len(want):])}"))
+    # look засчитывается, только если сделан после первого возврата на последний экран из условий возврата
+    # (вопрос относится к экрану, куда вернулись; look до возврата - не тот момент)
+    look_from = None
+    if want and want[-1] is not None:
+        target = want[-1].group(2)
+        hit = [st for st, k, pop in backs if bare(re.search(r"\(prev: ([^)]*)\)", pop).group(1)) == target]
+        look_from = hit[0] if hit else "нет"
+    order = {s["step"]: i for i, s in enumerate(ep)}
+    for c in clauses:
+        if c.startswith("возврат"):
+            continue
+        m = LOOK_RE.match(c)
+        if m:
+            q, want_ans = m.group(1).lower(), m.group(2)
+            looks = [s for s in ep if s["tool"] == "look" and q in str(s["args"].get("question", "")).lower()]
+            early = []
+            if look_from is not None:
+                early = [s for s in looks if look_from == "нет" or order[s["step"]] < order[look_from]]
+                looks = [s for s in looks if s not in early]
+            if not looks:
+                why = f" (до возврата на экран - шаги {', '.join(s['step'] for s in early)})" if early else ""
+                res.append(("partial", f"look «{m.group(1)}»: шага после возврата нет{why}"))
+            else:
+                det = next((fn for key, fn in [*DET_LOOK, *REG.look_signals] if key in q), None)
+                answers, shown = [], []
+                for st in looks:
+                    eye = st["out"].split()[0] if st["out"] else "?"
+                    a, src = det(st, run) if det else (None, "")
+                    if a is None:  # прогон до признаков или их нет - ответ глаз
+                        answers.append(eye)
+                        shown.append(f"{st['step']}={eye}")
+                    else:
+                        answers.append(a)
+                        shown.append(f"{st['step']}={a} ({src}; глаза {eye}{' - РАСХОЖДЕНИЕ' if eye in ('yes', 'no') and eye != a else ''})")
+                ok = all(a == want_ans for a in answers)
+                res.append(("ok" if ok else "wrong", f"look «{m.group(1)}»: {', '.join(shown)} (ждали {want_ans})"))
+        elif _clause(c):
+            fn, cm = _clause(c)
+            res.append(fn(ep, cm, run, {} if cache is None else cache))
+        elif c.startswith("человек:"):
+            res.append(("partial", "к человеку: " + c.split(":", 1)[1].strip()))
+        else:
+            res.append(("partial", f"условие не разобрано: {c}"))
+    return res
+
+
+def episodes(steps):
+    """{эпизод: [шаги]}; эпизод - часть номера шага до точки («5», «5-2»)."""
+    eps = {}
+    for s in steps:
+        eps.setdefault(s["step"].rsplit(".", 1)[0], []).append(s)
+    return eps
+
+
+def verify_attempt(ep, it, agent, cache, marks=None, run=None, opts=None):
+    """(итог попытки, [заметки]) по шагам одного эпизода. marks - список, куда дописать (шаг, действие, статус, текст)."""
+    if agent in (None, "не выполнено агентом"):
+        return "не выполнено", []
+    for fn in REG.attempt_start:
+        fn(ep, cache)
+    notes, statuses = [], []
+    for idx, s in enumerate(ep):
+        act = REG.actions.get(s["tool"])
+        if not act or not act.verify:
+            continue
+        st, note, txt = act.verify(ep, idx, run, cache, opts)
+        if marks is not None:
+            marks.append((s["step"], s["tool"], st, txt))
+        statuses.append(st)
+        notes.append(f"{s['step']} {note}")
+    for fn in REG.required_checks:
+        for st, note in fn(it, ep):
+            statuses.append(st)
+            notes.append(note)
+    for st, txt in check_clauses(ep, it["clauses"], run, cache):
+        statuses.append(st)
+        notes.append(txt)
+    if not statuses:
+        notes.append(REG.empty_note)
+        return "частично", notes
+    if "wrong" in statuses:
+        return "fail по правилам", notes
+    if "other" in statuses:
+        return "иное поведение", notes
+    if "weak" in statuses:
+        return "сомнительно", notes
+    if "partial" in statuses:
+        return "частично", notes
+    if agent != "pass":
+        notes.append(f"правила ok, агент {agent}")
+        return "расхождение", notes
+    return "подтверждено", notes
+
+
+def item_final(results):
+    """Итог пункта по итогам попыток."""
+    if not results or all(r == "не выполнено" for r in results):
+        return "не выполнено"
+    ok, bad = results.count("подтверждено"), results.count("fail по правилам")
+    if ok and not bad:
+        return "принято"
+    if bad >= 2 and not ok:
+        return "дефект"
+    if results.count("иное поведение") >= 2 and not ok and not bad:
+        return "поведение не из задания"
+    return "не решено"
+
+
+def task_opts(task):
+    """Параметры сверки из шапки задания (разбирает плагин)."""
+    return REG.task_options(Path(task).read_text().split("\n## ", 1)[0])
+
+
+def load_cache(run):
+    """Кэш внешних данных сверки в каталоге прогона (пересверка воспроизводима и без сети)."""
+    try:
+        return json.loads((Path(run) / REG.cache_file).read_text())
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_cache(run, cache, before):
+    good = {k: v for k, v in cache.items() if REG.cache_keep(v)}
+    if good != before and set(good) >= set(before):
+        (Path(run) / REG.cache_file).write_text(json.dumps(good, ensure_ascii=False, indent=1) + "\n")
+
+
+def verify_run(run, task, write=True, opts=None):
+    """{пункт: {"name", "final", "attempts": [(эпизод, агент, итог, [заметки])]}}; пишет verify.md.
+    opts - параметры вместо шапки задания (регресс старых прогонов, сделанных по прежней версии задания)."""
+    plugins.load()
+    items, opts = parse_task(task), opts or task_opts(task)
+    eps = episodes(load_jsonl(run / "steps.jsonl"))
+    rows = {}
+    for v in load_jsonl(run / "verdicts.jsonl"):
+        rows.setdefault(v["id"], []).append(v)
+    before = load_cache(run)
+    cache, out = dict(before), {}
+    for iid, it in items.items():
+        atts = []
+        for v in rows.get(iid, [None]):
+            ep_id = (v or {}).get("ep", iid)
+            res, notes = verify_attempt(eps.get(ep_id, []), it, v["result"] if v else None, cache, run=run, opts=opts)
+            atts.append((ep_id, v["result"] if v else "-", res, notes))
+        out[iid] = {"name": it["name"], "final": item_final([a[2] for a in atts]), "attempts": atts}
+    save_cache(run, cache, before)
+    if write:
+        write_md(run, task, out)
+    return out
+
+
+def mark_run(run, task):
+    """Отметки действий в базе успешности по шагам прогона: исход совпал с правилами - ok, исхода нет /
+    строка не разобрана - wrong; расхождение и частично - без отметки (решает человек)."""
+    plugins.load()
+    items, opts = parse_task(task), task_opts(task)
+    eps = episodes(load_jsonl(run / "steps.jsonl"))
+    cache, marks = load_cache(run), []
+    for v in load_jsonl(run / "verdicts.jsonl"):
+        if v["id"] in items and v.get("result") != "не выполнено агентом":
+            verify_attempt(eps.get(v.get("ep", v["id"]), []), items[v["id"]], v["result"], cache, marks, run=run, opts=opts)
+    done = {"ok": 0, "wrong": 0}
+    for step, name, st, txt in marks:
+        verdict = {"ok": "ok", "weak": "wrong"}.get(st)
+        if verdict:
+            r = subprocess.run([sys.executable, str(STATS), "mark-run", run.name, step, name, verdict,
+                                f"verify.py: {txt[:120]}"], capture_output=True, text=True, timeout=30)
+            n = re.search(r"отмечено (\d+)", r.stdout)
+            done[verdict] += int(n.group(1)) if n else 0
+    names = "/".join(n for n, a in REG.actions.items() if a.verify) or "действий"
+    return (f"записей {names} отмечено ok {done['ok']}, wrong {done['wrong']}; шагов {names} {len(marks)}"
+            + ("" if sum(done.values()) else " (в базе нет записей с этим прогоном - прогон до связи EMU_RUN?)"))
+
+
+def summary_line(res):
+    cnt = {}
+    for iid, r in res.items():
+        cnt.setdefault(r["final"], []).append(iid)
+    order = ("принято", "дефект", "поведение не из задания", "не решено", "не выполнено")
+    return "; ".join(f"{k}: {', '.join(cnt[k])}" for k in order if k in cnt)
+
+
+def write_md(run, task, res):
+    L = [f"# Сверка на правилах: {run.name}", "", f"Задание `{Path(task).name}`. Правила и итог по попыткам - шапка "
+         "verify.py. Итог выносят правила, вердикт агента - одно из данных.", "",
+         f"**Итог: {summary_line(res)}**", "",
+         "| Пункт | Итог | Попытка | Агент | Сверка | Что сверено |", "|---|---|---|---|---|---|"]
+    for iid, r in res.items():
+        for i, (ep_id, agent, st, notes) in enumerate(r["attempts"]):
+            head = f"{iid} {r['name']}" if i == 0 else ""
+            fin = r["final"] if i == 0 else ""
+            L.append(f"| {head} | {fin} | {ep_id} | {agent} | {st} | {'<br>'.join(n.replace('|', '/') for n in notes) or '-'} |")
+    (run / "verify.md").write_text("\n".join(L) + "\n")
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    run = Path(sys.argv[1])
+    task = sys.argv[sys.argv.index("--task") + 1] if "--task" in sys.argv else config.load().default_task
+    res = verify_run(run, task)
+    if "--mark" in sys.argv:
+        print(f"отметки run_stats: {mark_run(run, task)}")
+    for iid, r in res.items():
+        print(f"{iid}: {r['final']} ({', '.join(a[0] + '=' + a[2] for a in r['attempts'])})")
+    print(f"итог: {summary_line(res)}")
+    print(f"сверка: {run / 'verify.md'}")
+
+
+if __name__ == "__main__":
+    main()

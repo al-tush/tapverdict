@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Единственная точка входа проверки приложения на эмуляторе. Каталог адаптера - CHECK_APP_DIR.
+#   check up | down | status                              сессия эмулятора (замок, снапшот)
+#   check run run|build|install|start|stop|reload|restart  сборка и запуск приложения
+#   check exec <команда>                                  команда с окружением сессии
+#   check screen | ui | log | data | stats
+#   check agent --task <задание.md>      check diff [--dry]
+#   check verify | audit | regress | replay | prep | git-state | git-changes
+#   check x <команда адаптера> [аргументы]                исполняемый файл CHECK_APP_DIR/plugins/<команда>.{sh,py}
+set -euo pipefail
+export CHECK_CORE_DIR="$(cd "$(dirname "$0")" && pwd)"
+[ -n "${CHECK_APP_DIR:-}" ] || { echo "CHECK_APP_DIR не задан: каталог адаптера приложения" >&2; exit 64; }
+E=$CHECK_CORE_DIR/emu
+P=$CHECK_CORE_DIR/tapverdict
+PY=${CHECK_PYTHON:-/usr/bin/python3}
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case $cmd in
+    up|down|status|git-state|git-changes) exec "$E/session.sh" "$cmd" "$@" ;;
+    run) exec "$E/app.sh" "$@" ;;
+    exec) exec "$E/session.sh" run "$@" ;;
+    screen) exec "$E/screen.sh" "$@" ;;
+    ui) exec "$E/session.sh" run ui.py "$@" ;;
+    log) exec "$E/log.sh" "$@" ;;
+    data) exec "$E/app_data.sh" "$@" ;;
+    diff) exec "$E/diff.sh" "$@" ;;
+    prep) exec "$E/session.sh" run prep.py "$@" ;;
+    stats|agent|verify|audit|regress|replay) exec "$PY" "$P/$cmd.py" "$@" ;;
+    x)
+        name=${1:?check x <команда адаптера>}; shift
+        for f in "$CHECK_APP_DIR/plugins/$name.sh" "$CHECK_APP_DIR/plugins/$name.py"; do
+            [ -x "$f" ] && exec "$f" "$@"
+        done
+        echo "нет команды адаптера: $name" >&2; exit 64 ;;
+    *) sed -n '2,9p' "$0"; exit 64 ;;
+esac

@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Подготовка состояния приложения по разделу «## Подготовка» задания агента - без модели.
+
+Раздел - строки-команды в блоке ``` (без блока - весь раздел); пустые строки и # пропускаются:
+  installed                 пакет стоит (pm path); подразумевается всегда
+  grant <разрешение>        pm grant до запуска: camera, notifications, location
+  deny <разрешение>         отказ без системного запроса (pm revoke + флаг user-fixed)
+  остальные команды - из плагинов адаптера
+Порядок фиксированный: installed → grant/deny → запуск с нуля → шаги плагинов after_launch →
+оверлеи → шаги плагинов after_overlays → главная.
+Оверлей поверх главной (config.overlays) закрывается своей клавишей и только по признаку: лишний BACK на
+главной снимает корневой маршрут (белый экран).
+
+  prep.py <задание.md> [--dry]      (под emu_session.sh run: нужен ANDROID_SERIAL)
+Вывод - строка на действие, последняя «prep ok» или «prep FAIL: …» (rc 1).
+"""
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tapverdict import config, plugins, ui  # noqa: E402
+from tapverdict.plugins import REG  # noqa: E402
+
+PERMS = {
+    "camera": ["android.permission.CAMERA"],
+    "notifications": ["android.permission.POST_NOTIFICATIONS"],
+    "location": ["android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION"],
+}
+class Fail(Exception):
+    pass
+
+
+def parse(path):
+    text = Path(path).read_text()
+    m = re.search(r"^## Подготовка\s*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    if not m:
+        raise Fail("в задании нет раздела «## Подготовка»")
+    body = m.group(1)
+    block = re.search(r"^```[^\n]*\n(.*?)^```", body, re.M | re.S)  # команды - в блоке кода, вокруг - пояснения
+    cmds = []
+    for raw in (block.group(1) if block else body).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        op, args = parts[0], parts[1:]
+        if op == "installed" and not args:
+            pass
+        elif op in ("grant", "deny") and len(args) == 1 and args[0] in PERMS:
+            pass
+        elif op in REG.preps and (parsed := REG.preps[op].parse(args)) is not None:
+            args = parsed
+        else:
+            raise Fail(f"не разобрана строка подготовки: {line!r}")
+        cmds.append((op, args))
+    return cmds
+
+
+def say(msg):
+    print(msg, flush=True)
+
+
+# Дамп дерева - 3-4 с; держим последний до следующего действия, чтобы ожидание и тап шли по одному дампу.
+_snap = None
+
+
+def snap(fresh=False):
+    global _snap
+    if fresh or _snap is None:
+        _snap = ui.nodes()
+    return _snap
+
+
+def find(text, exact=False):
+    t = text.lower()
+    return [n for n in snap() if n["label"] and ((n["label"].lower() == t) if exact else (t in n["label"].lower()))]
+
+
+def act(*args):
+    global _snap
+    _snap = None
+    ui.adb("shell", "input", *args)
+
+
+def sh(*args):
+    return ui.adb("shell", *args, check=False).strip()
+
+
+def wait_any(texts, timeout=30, exact=False):
+    """Первый из текстов, появившийся на экране; None - таймаут."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        labels = [n["label"].lower() for n in snap(fresh=True) if n["label"]]
+        for t in texts:
+            tl = t.lower()
+            if any((lb == tl) if exact else (tl in lb) for lb in labels):
+                return t
+        time.sleep(0.7)
+    return None
+
+
+def tap(text, exact=False, nth=0):
+    ns = find(text, exact)
+    if len(ns) <= nth:
+        raise Fail(f"не найдено на экране: {text!r}")
+    n = ns[nth]
+    act("tap", str(n["x"]), str(n["y"]))
+    ui.log("tap", text=text, ok=True, label=n["label"], x=n["x"], y=n["y"], by="prep")
+    time.sleep(1.2)
+
+
+def key(k):
+    act("keyevent", "KEYCODE_" + k)
+    ui.log("key", key=k, by="prep")
+    time.sleep(1.2)
+
+
+def top_activity():
+    m = re.search(r"topResumedActivity=\S+ \S+ (\S+)", sh("dumpsys", "activity", "activities"))
+    return m.group(1) if m else ""
+
+
+def type_text(text):
+    ime = sh("settings", "get", "secure", "default_input_method")
+    if "adbkeyboard" not in ime and not text.isascii():
+        raise Fail("кириллица: нужна клавиатура ADBKeyBoard")
+    if "adbkeyboard" in ime:
+        import base64
+        global _snap
+        _snap = None
+        ui.adb("shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT")
+        ui.adb("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", base64.b64encode(text.encode()).decode())
+    else:
+        act("text", text.replace(" ", "%s"))
+    ui.log("type", text=text, by="prep")
+    time.sleep(1.5)
+
+
+def home():
+    return config.load().home_text
+
+
+def settle(timeout=90):
+    """Ждать, пока приложение придёт на главную, оверлей или стартовый экран плагина. Системный запрос
+    разрешения - сбой. 90 с: после холодного старта дерево uiautomator может быть пустым полминуты."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if "permissioncontroller" in top_activity():
+            raise Fail("системный запрос разрешения - добавить grant/deny в подготовку")
+        got = wait_any([*config.load().overlays, home(), *REG.ready_texts], timeout=2, exact=False)
+        if got:
+            return got
+    raise Fail(f"за {timeout} с приложение не пришло на стартовый экран (верх: {top_activity()})")
+
+
+def close_overlays():
+    snap(fresh=True)  # оверлей может появиться через несколько секунд после главной
+    for text, k in config.load().overlays.items():
+        if find(text, exact=True):
+            key(k)
+            if wait_any([home()], timeout=8, exact=True) is None:
+                raise Fail(f"после {k} по оверлею нет главной")
+            say(f"оверлей «{text}» закрыт ({k})")
+
+
+def run(cmds):
+    pkg = config.load().package
+    h = sys.modules[__name__]
+    if not sh("pm", "path", pkg):
+        raise Fail(f"{pkg} не установлен")
+    ver = re.search(r"versionName=(\S+)", sh("dumpsys", "package", pkg))
+    say(f"installed: {pkg} {ver.group(1) if ver else '?'}")
+    for op, args in cmds:
+        if op == "grant":
+            for p in PERMS[args[0]]:
+                sh("pm", "grant", pkg, p)
+            say(f"grant {args[0]}")
+        elif op == "deny":
+            for p in PERMS[args[0]]:
+                sh("pm", "revoke", pkg, p)
+                sh("pm", "set-permission-flags", pkg, p, "user-set", "user-fixed")
+            say(f"deny {args[0]}")
+    sh("am", "force-stop", pkg)
+    sh("am", "start", "-n", f"{pkg}/{config.load().activity}")
+    say(f"запуск: {settle()}")
+    for op, args in cmds:
+        if op in REG.preps and REG.preps[op].stage == "after_launch":
+            REG.preps[op].run(h, args)
+    close_overlays()
+    for op, plug in REG.preps.items():
+        batch = [a for o, a in cmds if o == op]
+        if plug.stage == "after_overlays" and batch:
+            plug.run(h, batch)
+    if not find(home(), exact=True):
+        raise Fail("в конце подготовки приложение не на главной")
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    plugins.load()
+    try:
+        cmds = parse(sys.argv[1])
+        if "--dry" in sys.argv:
+            for op, args in cmds:
+                print(op, *args)
+            return
+        t0 = time.time()
+        run(cmds)
+        say(f"prep ok за {time.time() - t0:.0f} с")
+    except Fail as e:
+        say(f"prep FAIL: {e}")
+        sys.exit(1)
+    except subprocess.TimeoutExpired as e:
+        say(f"prep FAIL: таймаут {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

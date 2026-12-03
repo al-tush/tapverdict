@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+"""Локальный агент проверки приложения на эмуляторе.
+
+По файлу задания (tasks/*.md) агент на модели ollama исполняет пункты сам.
+Каждый пункт - отдельный эпизод с чистым контекстом: системный промпт + раздел «Общее» +
+текст пункта. Истории прошлых пунктов модель не видит; память - журнал $ART/journal.txt
+и шаги этого прогона. Инструменты - скрипты ядра и действия плагинов (вызов = один
+скрипт, в модель уходит сводка до 1500 символов). Картинки в контекст агента не идут:
+вопрос по виду экрана задаёт инструмент look модели-глазу, в ответ - yes/no и путь снимка.
+
+Вердикт пункта модель отдаёт инструментом verdict со ссылками на шаги («3.2»). Обвязка
+проверяет, что шаги есть в этом эпизоде; без ссылок вердикт помечается «без доказательств».
+Отчёт собирает обвязка из механического журнала шагов, не модель.
+
+Итог пункта выносит verify.py, не агент («правила + повтор»): после эпизода
+обвязка сверяет его правилами; пункт не решён - эпизод повторяется (--retries, эпизоды «5-2», «5-3»).
+look - только вопросы из текста пункта (look: «…»), отвечают два глаза (--eye, --eye2), ответ yes/no
+засчитывается при совпадении, иначе «?». Снимки шагов копируются в runs/<время>/shots/. В конце -
+verify.md и пакет аудита audit.md (audit.py: снимки, описание кейса, выжимка модели).
+
+  agent.py --task <задание.md> [--model <модель>] [--eye <модель>] [--eye2 <модель>]
+               [--items 1,2] [--build | --apk <путь>] [--max-turns 14] [--retries 2] [--keep-session] [--dry]
+
+До пунктов, без модели: --build (app.sh build, сбой сборки - прогон не начинается) или
+--apk - установка; затем сверка строки лога «Build commit:» с хешем дерева приложения (tree_hash_cmd) -
+не совпало - прогон не начинается; затем prep.py по разделу «## Подготовка» задания.
+
+Строка пункта «Подготовка пункта: ui tap «<текст>» [→ push <Экран>]; ui key <KEY> …» - обвязка исполняет её
+после сброса, до модели (модель строку не видит, видит итог). «→ push <Экран>» - ожидаемый переход по логу;
+нет его после 2 попыток - эпизод blocked (обвязка). Шаги пишутся как ui с args.by = «обвязка» (nav для verify.py).
+--dry - без эмулятора и модели: разобрать задание и напечатать эпизоды (проверка формата).
+Вывод: <runs_dir>/<время>/steps.jsonl, verdicts.jsonl, report.md. Запуск вне песочницы (adb, ollama).
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CORE = HERE.parent
+EMU = CORE / "emu"
+sys.path.insert(0, str(CORE))
+from tapverdict import config, plugins, verify  # noqa: E402
+from tapverdict.ollama import CHAT as OLLAMA_CHAT, ask as ask_vlm, img_b64  # noqa: E402
+from tapverdict.plugins import REG  # noqa: E402
+
+OUT_LIMIT = 1500
+MAX_CALLS_PER_TURN = 3
+MAX_CALLS = 24
+# потолок токенов на ход: ход с вызовом инструмента - 100-500 токенов; без потолка модель уходила в
+# долгую пустую генерацию (пустой content)
+NUM_PREDICT = 1024
+MAX_EMPTY = 2  # пустых ответов подряд - эпизод прекращается (blocked обвязки, повтор пункта решает verify)
+# признаки шага без исхода: pass/fail по такому шагу помечается «сомнительно»
+PREP_RE = re.compile(r"ui (tap|key) «?([^»→]+?)»?\s*(?:→\s*push (\S+))?$")
+WEAK = ("ОШИБКА", "таймаут")
+TEXT_VERDICT_RE = re.compile(r"^\W*verdict\W+(?:result\W+)?(pass|fail|blocked)\b", re.M | re.I)
+
+SYSTEM = """Ты проверяешь мобильное приложение на Android-эмуляторе по одному пункту задания.
+Действуешь только инструментами. Каждый вызов возвращает сводку с номером шага [шаг N.M].
+Правила:
+- Сначала подготовь состояние, затем выполни шаги пункта, затем проверь ожидание.
+- Где мы и что произошло - screen (дамп/OCR), не look. look - только вопросы, написанные в пункте
+  (look: «…»), дословно, в тот момент, к которому вопрос относится.
+- Не выдумывай: вердикт опирается только на вывод инструментов. Нет данных - verdict blocked.
+- Код приложения не меняй, ничего не устанавливай, данные приложения не стирай.
+- Закончи пункт вызовом verdict: result pass|fail|blocked, evidence - номера шагов, которые
+  доказывают вывод, note - 1-3 предложения по-русски: что ожидалось, что увидено.
+- Если инструмент вернул ошибку дважды подряд одинаково - не повторяй, переходи к verdict blocked."""
+
+TOOLS = [
+    {"name": "screen", "description": "Текущее состояние экрана: верхнее окно, новые события приложения (переходы, запросы, ошибки). dump=true - элементы UI с текстом; ocr=true - текст экрана по снимку (дамп Flutter часто без текста).",
+     "parameters": {"type": "object", "properties": {"dump": {"type": "boolean"}, "ocr": {"type": "boolean"}}}},
+    {"name": "ui", "description": "Действие на экране по тексту элемента. action: tap (arg - текст элемента), wait (arg - текст, ждать появления), find (arg - текст), key (arg - BACK|ENTER|HOME), dump (без arg), swipe (arg - up|down).",
+     "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["tap", "wait", "find", "key", "dump", "swipe"]}, "arg": {"type": "string"}}, "required": ["action"]}},
+    {"name": "log", "description": "Лог приложения с начала пункта: what=since - последние 25 событий (переходы, запросы), с arg - последние 25 строк лога, содержащих arg (обычный текст, не регулярка; несколько - через «, »; ищи короткую часть строки, например {example}); errors - ошибки и не-2xx; count - сколько раз встретились шаблоны (arg - через запятую).",
+     "parameters": {"type": "object", "properties": {"what": {"type": "string", "enum": ["since", "errors", "count"]}, "arg": {"type": "string"}}, "required": ["what"]}},
+    {"name": "look", "description": "Снять экран и задать модели-глазу вопрос да/нет из текста пункта. Ответ yes|no и путь снимка.",
+     "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}},
+    {"name": "verdict", "description": "Итог пункта. Завершает пункт.",
+     "parameters": {"type": "object", "properties": {
+         "result": {"type": "string", "enum": ["pass", "fail", "blocked"]},
+         "evidence": {"type": "array", "items": {"type": "string"}},
+         "note": {"type": "string"}}, "required": ["result", "evidence", "note"]}},
+]
+
+
+def all_tools():
+    """Общие инструменты и действия плагинов в порядке показа модели."""
+    out = json.loads(json.dumps(TOOLS))
+    for t in out:
+        if t["name"] == "log":
+            t["description"] = t["description"].replace("{example}", config.load().log_example)
+    for act in REG.actions.values():
+        pos = next((i + 1 for i, t in enumerate(out) if t["name"] == act.after), len(out) - 1)
+        out.insert(pos, act.schema)
+    return out
+
+
+def parse_task(path):
+    """Разделы «## Общее» и «## Пункт <id>: <название>». Строка «Агент: не выполняет» - пропуск."""
+    text = Path(path).read_text()
+    title = re.search(r"^# (.+)$", text, re.M).group(1).strip()
+    common = ""
+    items = []
+    for block in re.split(r"^## ", text, flags=re.M)[1:]:
+        head, _, body = block.partition("\n")
+        if head.startswith("Общее"):
+            common = body.strip()
+        m = re.match(r"Пункт (\w+):\s*(.+)", head)
+        if m:
+            # строка «Сверка:» - для verify.py, модели не показывается (вердикт и сверка независимы)
+            prep = [c.strip() for x in body.splitlines() if x.startswith("Подготовка пункта:")
+                    for c in x.split(":", 1)[1].split(";") if c.strip()]
+            body = "\n".join(x for x in body.splitlines() if not x.startswith(("Сверка:", "Подготовка пункта:")))
+            skip = re.search(r"^Агент:\s*не выполняет\s*[-—]?\s*(.*)$", body, re.M)
+            items.append({"id": m.group(1), "name": m.group(2).strip(), "body": body.strip(),
+                          "skip": skip.group(1).strip() if skip else None,
+                          "looks": re.findall(r"look:\s*«([^»]+)»", body), "prep": prep})
+    return title, common, items
+
+
+class Runner:
+    def __init__(self, a, out):
+        self.a, self.out = a, out
+        self.env = dict(os.environ, EMU_OWNER=a.owner, EMU_AGENT=a.model, EMU_RUN=out.name)
+        self.steps = out / "steps.jsonl"
+        self.ep, self.n = None, 0
+        self.looks = []
+        self.outs = {}
+        self.setup = []  # строки «Сборка и подготовка» для отчёта
+        self.last_nav = []
+
+    def sh(self, args, timeout=180):
+        self.env["EMU_STEP"] = f"{self.ep}.{self.n + 1}"  # шаг для stats/runs.jsonl (run_stats.py mark-run)
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout, env=self.env)
+            return r.returncode, (r.stdout + r.stderr).strip()
+        except subprocess.TimeoutExpired:
+            return 124, f"таймаут {timeout} с"
+
+    def lib(self, script, *args, timeout=180):
+        return self.sh([str((HERE if script.endswith(".py") else EMU) / script), *args], timeout)
+
+    def keep_shots(self, sid, text):
+        """Снимки из вывода шага - копия в runs/<время>/shots/ (во временном каталоге сессии
+        снимок может перезаписаться следующим действием)."""
+        kept = []
+        for src in dict.fromkeys(re.findall(r"(/\S+\.png)", text)):
+            if os.path.isfile(src):
+                dst = self.out / "shots" / f"{sid}_{os.path.basename(src)}"
+                dst.parent.mkdir(exist_ok=True)
+                shutil.copyfile(src, dst)
+                kept.append(str(dst.relative_to(self.out)))
+                # дамп дерева UI того же экрана (<снимок>.ui.json) - рядом, для verify.py
+                dump = src[:-4] + ".ui.json"
+                if os.path.isfile(dump):
+                    shutil.copyfile(dump, str(dst)[:-4] + ".ui.json")
+        return kept
+
+    def step(self, tool, args, rc, text, extra=None):
+        self.n += 1
+        sid = f"{self.ep}.{self.n}"
+        rec = {"step": sid, "t": time.strftime("%H:%M:%S"), "tool": tool, "args": args, "rc": rc,
+               "out": text[:4000], **(extra or {})}
+        shots = self.keep_shots(sid, text)
+        if shots:
+            rec["shots"] = shots
+        with self.steps.open("a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        self.outs[sid] = (rc, text)
+        return sid, f"[шаг {sid}] rc={rc}\n{text[:OUT_LIMIT]}"
+
+    def nav_dump(self, sid):
+        """Дерево UI экрана, открытого переходом ui-шага, - для verify.py (модели не показывается).
+        Путь относительно каталога прогона или None; при сбое - один повтор."""
+        rel = f"shots/{sid}_nav.ui.json"
+        dst = (self.out / rel).resolve()
+        dst.parent.mkdir(exist_ok=True)
+        for attempt in range(2):
+            if attempt:
+                time.sleep(1)
+            rc, _ = self.sh([str(EMU / "session.sh"), "run", "sh", "-c", f'ui.py dump --json > "{dst}"'], 60)
+            if rc == 0 and dst.is_file() and '"label"' in dst.read_text():
+                return rel
+        if dst.is_file():
+            dst.unlink()
+        return None
+
+    def call(self, name, args):
+        if name == "screen":
+            opts = (["--dump", "--max", "30"] if args.get("dump") else []) + (["--ocr"] if args.get("ocr") else [])
+            rc, out = self.lib("screen.sh", f"ep{self.ep}", *opts)
+        elif name == "ui":
+            act = args.get("action", "dump")
+            rest = [args["arg"]] if args.get("arg") else []
+            mark = f"ui{self.ep}_{self.n + 1}"
+            if act in ("tap", "key"):
+                self.lib("log.sh", "mark", mark)
+            rc, out = self.lib("session.sh", "run", "ui.py", act, *rest, timeout=60)
+            if act == "dump":
+                out = "\n".join(out.splitlines()[:30])
+            if act in ("tap", "key"):
+                # переходы после действия - в журнал шагов для verify.py, модели не показываются
+                time.sleep(1.5)
+                _, lg = self.lib("log.sh", "since", mark, "--all", "--grep", config.load().nav_grep, "--max", "10")
+                nav = re.findall(config.load().nav_re, lg)
+                self.last_nav = nav
+                extra = {"nav": nav}
+                if any(": push " in n for n in nav):
+                    dump = self.nav_dump(f"{self.ep}.{self.n + 1}")
+                    if dump:
+                        extra["nav_dump"] = dump
+                return self.step(name, args, rc, out, extra)
+        elif name == "log":
+            what, mark = args.get("what", "since"), f"ep{self.ep}"
+            rest = {"since": [mark, "--max", "25"], "errors": ["--since", mark],
+                    "count": [args.get("arg", ""), "--since", mark]}.get(what, [mark])
+            subs = log_substrings(args.get("arg")) if what == "since" else []
+            if subs:
+                rest += ["--grep", "|".join(ere_escape(x) for x in subs)]
+            rc, out = self.lib("log.sh", what, *rest)
+            if subs:
+                out = "фильтр (подстроки): " + "; ".join(subs) + "\n" + out
+        elif name in REG.actions:
+            rc, out = REG.actions[name].run(self, args)
+        elif name == "look":
+            q = str(args.get("question", "")).strip()
+            allowed = self.looks
+            hit = [x for x in allowed if x.strip().lower() == q.lower()] or \
+                [x for x in allowed if q and (q.lower() in x.lower() or x.lower() in q.lower())]
+            if not hit:
+                why = f"разрешены только вопросы пункта: {allowed}" if allowed else "в пункте нет вопросов look"
+                return self.step("look", {"question": q}, 2, f"look не выполнен: {why}")
+            return self.look(hit[0])
+        else:
+            return None, f"неизвестный инструмент {name}"
+        return self.step(name, args, rc, out)
+
+    def look(self, q):
+        rc, out = self.lib("screen.sh", f"look{self.ep}", "--shot")
+        m = re.search(r"(/\S+\.png)", out)
+        if not m:
+            return self.step("look", {"question": q}, 1, "снимок не получен: " + out[-300:])
+        shot = m.group(1)
+        # детерминированные признаки того же момента для verify.py (модели не показываются): показ клавиатуры
+        # по системе (mInputShown - запрос показа; у ADBKeyBoard окна нет, на снимке её не видно никогда) и
+        # дерево UI рядом со снимком (история поиска и т.п.)
+        _, imo = self.sh([str(EMU / "session.sh"), "run", "sh", "-c", '"$ADB" shell dumpsys input_method'], 30)
+        ime = re.search(r"mInputShown=(true|false)", imo)
+        self.sh([str(EMU / "session.sh"), "run", "sh", "-c", f'ui.py dump --json > "{shot[:-4]}.ui.json"'], 60)
+        img = img_b64(shot, 1280)
+        answers, parts = [], []
+        for eye in dict.fromkeys([self.a.eye, self.a.eye2]):
+            t0 = time.time()
+            try:
+                ans = ask_vlm(eye, f"Смотри на скриншот экрана телефона. Вопрос: {q}\nОтветь одним словом: yes или no.",
+                              img, timeout=180).lower()
+                yn = "yes" if re.search(r"\byes\b|\bда\b", ans) else ("no" if re.search(r"\bno\b|\bнет\b", ans) else "?")
+            except Exception as e:  # noqa: BLE001
+                yn = "?"
+                ans = f"ошибка модели: {e}"
+            answers.append(yn)
+            parts.append(f"{eye}={yn} {time.time() - t0:.1f} с")
+        # два глаза: ответ засчитывается, только если совпал
+        final = answers[0] if len(set(answers)) == 1 else "?"
+        return self.step("look", {"question": q}, 0 if final != "?" else 1,
+                         f"{final} ({'; '.join(parts)}); снимок {shot}",
+                         {"eyes": answers, "ime_shown": (ime.group(1) == "true") if ime else None})
+
+    def item_prep(self, cmds):
+        """«Подготовка пункта:» - ui-действия обвязки до модели. (ok, текст для модели, [шаги])."""
+        lines, sids = [], []
+        for c in cmds:
+            m = PREP_RE.match(c)
+            if not m:
+                return False, f"подготовка пункта: не разобрано «{c}»", sids
+            act, arg, want = m.group(1), m.group(2).strip(), m.group(3)
+            seen = []
+            for _ in range(2):
+                sid, _txt = self.call("ui", {"action": act, "arg": arg, "by": "обвязка"})
+                sids.append(sid)
+                seen += self.last_nav
+                if self.outs[sid][0] == 0 and (not want or any(f": push {want} " in n for n in seen)):
+                    break
+                time.sleep(2)
+            else:
+                return False, f"подготовка пункта: ui {act} «{arg}» - нет перехода push {want} (шаги {', '.join(sids)})", sids
+            lines.append(f"[шаг {sid}] ui {act} «{arg}» - выполнено" + (f", открыт экран {want}" if want else ""))
+        return True, "\n".join(lines), sids
+
+    def reset(self):
+        """Перед эпизодом: приложение с нуля, на главной, метка лога."""
+        self.sh([str(EMU / "session.sh"), "run", "sh", "-c", f'"$ADB" shell am force-stop {config.load().package}'], 30)
+        rc, out = self.lib("app.sh", "start", timeout=90)
+        # после холодного старта дерево uiautomator пустое до минуты - модели его не отдаём
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            _, d = self.lib("session.sh", "run", "ui.py", "dump", timeout=60)
+            if d.strip():
+                break
+        out += f"; дерево UI {'есть' if d.strip() else 'ПУСТО'} через {time.time() - t0:.0f} с"
+        self.lib("log.sh", "mark", f"ep{self.ep}")
+        # метка screen_state.sh одна на сессию: без неё первый screen эпизода показал бы события прошлого
+        self.lib("log.sh", "mark", "screen")
+        return self.step("reset", {}, rc, out)
+
+
+def build_and_check(run, a):
+    """Сборка (--build) или установка (--apk), затем сверка «Build commit:» в логе с хешем дерева приложения.
+    Любой сбой - прогон не начинается (возврат текста причины)."""
+    run.ep = "prep"
+    apk = a.apk
+    if a.build:
+        rc, out = run.lib("app.sh", "build", timeout=900)
+        run.step("build", {}, rc, out)
+        if rc != 0:
+            return f"сборка не собралась: {out.splitlines()[-1] if out else rc}"
+        m = re.search(r"^ok (\S+\.apk)", out, re.M)
+        if not m:
+            return f"сборка: не найден путь APK в выводе: {out[-300:]}"
+        apk = m.group(1)
+        run.setup.append(out.splitlines()[-1])
+    if apk:
+        rc, out = run.lib("app.sh", "install", apk, timeout=300)
+        run.step("install", {"apk": apk}, rc, out)
+        if rc != 0:
+            return f"установка не удалась: {out[-300:]}"
+        run.setup.append(out.splitlines()[-1])
+    rc, tree = run.sh(config.load().tree_hash_cmd, 60)
+    if rc != 0:
+        return f"хеш дерева: {tree}"
+    run.sh([str(EMU / "session.sh"), "run", "sh", "-c", f'"$ADB" shell am force-stop {config.load().package}'], 30)
+    rc, out = run.lib("app.sh", "start", timeout=90)
+    pid = re.search(r"pid=(\d+)", out)
+    if rc != 0 or not pid:
+        return f"приложение не запустилось: {out[-300:]}"
+    got = None
+    for _ in range(15):
+        _, log = run.lib("session.sh", "run", "sh", "-c", f'"$ADB" logcat -d -s flutter --pid={pid.group(1)}', timeout=30)
+        m = re.search(config.load().build_hash_re, log)
+        if m:
+            got = m.group(1)
+            break
+        time.sleep(2)
+    ok = got == tree.strip()
+    line = f"Build commit в логе {got or 'не найден'}, дерево приложения {tree.strip()}: {'совпало' if ok else 'НЕ совпало'}"
+    run.step("build_check", {}, 0 if ok else 1, line)
+    run.setup.append(line)
+    if not ok:
+        return line + " - установленная сборка не из текущего дерева (пересобрать: --build)"
+    rc, out = run.lib("session.sh", "run", "prep.py", str(Path(a.task).resolve()), timeout=300)
+    run.step("prep", {}, rc, out)
+    run.setup.append((out.splitlines() or ["prep: пусто"])[-1])
+    if rc != 0:
+        return f"подготовка: {out[-400:]}"
+    return None
+
+
+def log_substrings(arg):
+    """arg «log since» от модели - текст, не регулярка: подстроки строки лога через «, » (запятая без пробела
+    остаётся в подстроке: ids=1,2). Префикс вывода (config.log_wrapper_re) и кавычки снимаем - в логе их нет."""
+    out = []
+    for p in re.split(r",\s+", (arg or "").strip()):
+        wrap = config.load().log_wrapper_re
+        p = (re.sub(wrap, "", p.strip()) if wrap else p.strip()).strip("«»\"' ")
+        if p:
+            out.append(p)
+    return out
+
+
+def ere_escape(s):
+    """Буквальная подстрока для grep -E (log_slice.sh --grep)."""
+    return re.sub(r"([\\.\[\](){}*+?|^$])", r"\\\1", s)
+
+
+def tools_for(item):
+    """Инструменты эпизода: у look вопрос - только из пункта; вопросов нет - look не даётся."""
+    out = []
+    for t in all_tools():
+        if t["name"] == "look":
+            if not item["looks"]:
+                continue
+            t = json.loads(json.dumps(t))
+            t["parameters"]["properties"]["question"]["enum"] = item["looks"]
+        out.append(t)
+    return out
+
+
+def text_verdict(content):
+    """Вердикт, написанный текстом вместо вызова (instruct так делает): «verdict: result pass, evidence [...], note "..."»
+    или без слова result: «verdict blocked, evidence: [], note: "..."». Слово verdict - в начале строки: упоминание
+    в середине фразы («иначе переходи к verdict blocked») вердиктом не считается."""
+    m = TEXT_VERDICT_RE.search(content or "")
+    if not m:
+        return None
+    ev = re.search(r"evidence\W*\[([^\]]*)\]", content)
+    note = re.search(r"note\W*\"(.*)\"", content, re.S)
+    return {"result": m.group(1).lower(), "evidence": re.findall(r"[\w.\-]+", ev.group(1)) if ev else [],
+            "note": note.group(1) if note else content.strip()}
+
+
+def chat(model, messages, timeout, tools, num_ctx=16384):
+    body = {"model": model, "messages": messages, "tools": [{"type": "function", "function": t} for t in tools],
+            "stream": False, "think": False, "options": {"temperature": 0.1, "num_ctx": num_ctx, "num_predict": NUM_PREDICT}}
+    req = urllib.request.Request(OLLAMA_CHAT, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def episode(run, common, item, a, ep_id):
+    run.ep, run.n = ep_id, 0
+    run.looks = item["looks"]
+    tools = tools_for(item)
+    _, reset_out = run.reset()
+    usage = {"prompt": 0, "out": 0, "turns": 0}
+    state = f"Состояние после сброса:\n{reset_out}"
+    prep_sids = []
+    if item.get("prep"):
+        ok, ptxt, prep_sids = run.item_prep(item["prep"])
+        if not ok:
+            return {"result": "blocked", "evidence": [], "note": ptxt, "check": "обвязка"}, usage
+        state += f"\n\nПодготовка пункта (сделала обвязка, повторять не нужно):\n{ptxt}"
+    user = f"Общее:\n{common}\n\nПункт {item['id']}: {item['name']}\n{item['body']}\n\n{state}"
+    msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
+    sids, retries = set(prep_sids), 0
+    sigs, ncalls, empty = [], 0, 0
+    seen = set()
+    for turn in range(a.max_turns):
+        if a.nudge_turn and turn + 1 == a.nudge_turn:
+            msgs.append({"role": "user", "content": f"Идёт ход {a.nudge_turn} из {a.max_turns}. Данных достаточно - сейчас вызови verdict; "
+                                                    "нет - сделай только то, чего не хватает, и вызови verdict."})
+        try:
+            r = chat(a.model, msgs, 600, tools, a.num_ctx)
+        except Exception as e:  # noqa: BLE001
+            return {"result": "blocked", "evidence": [], "note": f"ошибка модели: {e}", "check": "обвязка"}, usage
+        usage["prompt"] = max(usage["prompt"], r.get("prompt_eval_count", 0))
+        usage["out"] += r.get("eval_count", 0)
+        usage["turns"] = turn + 1
+        msg = r.get("message", {})
+        calls = msg.get("tool_calls") or []
+        msgs.append({"role": "assistant", "content": msg.get("content", ""), **({"tool_calls": calls} if calls else {})})
+        tv = None if calls else text_verdict(msg.get("content"))
+        if not calls:
+            run.step("text", {}, 0, msg.get("content", "") or "(пусто)",
+                     {"eval": r.get("eval_count", 0), "sec": round(r.get("total_duration", 0) / 1e9, 1),
+                      **({"verdict_text": True} if tv else {})})
+        if tv:
+            calls = [{"function": {"name": "verdict", "arguments": tv}}]
+        if not calls:
+            empty = empty + 1 if not (msg.get("content") or "").strip() else 0
+            if empty >= MAX_EMPTY:
+                return {"result": "blocked", "evidence": [], "check": "обвязка",
+                        "note": f"{MAX_EMPTY} пустых ответа модели подряд"}, usage
+            msgs.append({"role": "user", "content": "Продолжай инструментами; закончи пункт вызовом verdict."})
+            continue
+        empty = 0
+        if len(calls) > MAX_CALLS_PER_TURN:
+            msgs.append({"role": "user", "content": f"За ход выполняются первые {MAX_CALLS_PER_TURN} вызова, остальные отброшены: смотри результат, потом решай."})
+        for tc in calls[:MAX_CALLS_PER_TURN]:
+            fn = tc.get("function", {})
+            name, args = fn.get("name"), fn.get("arguments") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {}
+            if name == "verdict":
+                ev = [str(e).replace("шаг", "").strip() for e in args.get("evidence", [])]
+                bad = [e for e in ev if e not in sids]
+                if (bad or not ev) and retries == 0:
+                    retries += 1
+                    msgs.append({"role": "tool", "content": f"evidence должно ссылаться на номера шагов этого пункта: {sorted(sids)}; неверные: {bad or 'пусто'}. Вызови verdict снова."})
+                    continue
+                args["evidence"] = ev
+                args["check"] = "ok" if ev and not bad else f"без доказательств ({bad or 'пусто'})"
+                weak = [e for e in ev if e in run.outs and (run.outs[e][0] != 0 or any(w in run.outs[e][1] for w in (*WEAK, *REG.weak_marks)))]
+                if weak and args["check"] == "ok":
+                    args["check"] = f"сомнительно: шаги {', '.join(weak)} без исхода или со сбоем инструмента"
+                acted = [n for n in sigs if n.startswith(("ui", *(k for k, v in REG.actions.items() if v.acts)))]
+                if args.get("result") in ("pass", "fail") and not acted and args["check"] == "ok":
+                    args["check"] = "сомнительно: вердикт без единого действия на экране в пункте"
+                return args, usage
+            sig = name + json.dumps(args, sort_keys=True, ensure_ascii=False)
+            sigs.append(sig)
+            ncalls += 1
+            if ncalls > MAX_CALLS:
+                return {"result": "blocked", "evidence": [], "note": f"больше {MAX_CALLS} вызовов без verdict", "check": "обвязка"}, usage
+            if sigs[-3:] == [sig] * 3:
+                msgs.append({"role": "tool", "content": "Третий одинаковый вызов подряд не выполнен: результат не изменится. Сделай другое действие или verdict."})
+                continue
+            if a.no_repeat and name not in ("screen", "look", "ui"):
+                if sig in seen:
+                    msgs.append({"role": "tool", "content": "Этот вызов с теми же аргументами уже был, не выполнен. Смотри прежний результат; сделай другое действие или verdict."})
+                    continue
+                if name in REG.actions and REG.actions[name].acts:
+                    seen.clear()    # после действия прежние чтения лога могут дать новое
+                seen.add(sig)
+            elif a.no_repeat and name == "ui":
+                seen.clear()
+            sid, text = run.call(name, args)
+            if sid:
+                sids.add(sid)
+            msgs.append({"role": "tool", "content": text})
+    return {"result": "blocked", "evidence": [], "note": f"лимит {a.max_turns} ходов без verdict", "check": "обвязка"}, usage
+
+
+def report(out, title, a, rows, steps_file):
+    steps = {}
+    if steps_file.exists():
+        for line in steps_file.read_text().splitlines():
+            s = json.loads(line)
+            steps[s["step"]] = s
+    eyes = "` и `".join(dict.fromkeys([a.eye, a.eye2]))
+    L = [f"# Отчёт агента: {title}", "",
+         f"Модель-агент `{a.model}`, глаза look `{eyes}`, {time.strftime('%d.%m.%Y %H:%M')}. Вердикты - модели; "
+         "доказательства - механический журнал шагов (steps.jsonl), не пересказ модели.", "",
+         "| Пункт | Вердикт | Проверка ссылок | Ходов | Сек | Заметка агента |", "|---|---|---|---|---|---|"]
+    for r in rows:
+        L.append(f"| {r.get('ep', r['id'])} {r['name']} | {r['result']} | {r.get('check', '-')} | {r.get('turns', '-')} | {r.get('sec', '-')} | {r.get('note', '').replace('|', '/')} |")
+    if getattr(a, "setup", None):
+        L += ["", "## Сборка и подготовка", ""] + [f"- {x}" for x in a.setup]
+    L += ["", "## Доказательства", ""]
+    for r in rows:
+        for e in r.get("evidence", []):
+            s = steps.get(e)
+            if s:
+                first = s["out"].strip().splitlines()[:3]
+                L.append(f"- {r['id']} / шаг {e} `{s['tool']} {json.dumps(s['args'], ensure_ascii=False)}`: {' / '.join(first)[:300]}")
+    (out / "report.md").write_text("\n".join(L) + "\n")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--task", required=True)
+    plugins.load()
+    cfg = config.load()
+    ap.add_argument("--model", default=cfg.model)
+    ap.add_argument("--eye")
+    ap.add_argument("--eye2", default=cfg.eye2, help="второй глаз для look (ответ - при совпадении)")
+    ap.add_argument("--retries", type=int, default=2, help="повторов нерешённого пункта")
+    ap.add_argument("--items")
+    ap.add_argument("--apk")
+    ap.add_argument("--build", action="store_true", help="сборка и установка из текущего дерева приложения")
+    ap.add_argument("--max-turns", type=int, default=14)
+    ap.add_argument("--num-ctx", type=int, default=16384, help="контекст модели-агента")
+    ap.add_argument("--nudge-turn",type=int, default=0, help="на этом ходу напомнить про verdict (0 - нет)")
+    ap.add_argument("--no-repeat", action="store_true", help="не выполнять повторный вызов с теми же аргументами (кроме screen, look, ui)")
+    ap.add_argument("--repeat", type=int, default=0, help="замер: каждый пункт ровно N раз вместо повторов до решения")
+    ap.add_argument("--no-audit", action="store_true", help="не запускать audit.py в конце")
+    ap.add_argument("--keep-session", action="store_true", help="не делать emu_session down в конце")
+    ap.add_argument("--owner", default=f"{uuid.uuid4().hex[:8]}-emu-agent")
+    ap.add_argument("--dry", action="store_true")
+    a = ap.parse_args()
+    a.eye = a.eye or a.model
+    a.task = str(Path(a.task).resolve())
+    title, common, items = parse_task(a.task)
+    if a.items:
+        want = set(a.items.split(","))
+        items = [i for i in items if i["id"] in want]
+    if a.dry:
+        print(f"{title}: {len(items)} пунктов; Общее {len(common)} симв.")
+        for i in items:
+            state = f"пропуск: {i['skip']}" if i["skip"] is not None else f"{len(i['body'])} симв., look: {i['looks']}, подготовка: {i['prep']}"
+            print(f"  {i['id']} {i['name']} - {state}")
+        return
+    out = Path(cfg.runs_dir) / time.strftime("%Y-%m-%d_%H%M%S")
+    out.mkdir(parents=True)
+    run = Runner(a, out)
+    rc, up = run.lib("session.sh", "up", "--agent", a.model, "--goal", title, timeout=300)
+    print(up)
+    if rc != 0:
+        sys.exit(f"emu_session up: rc={rc}")
+    rows = []
+    try:
+        a.setup = run.setup
+        why = build_and_check(run, a)
+        for x in run.setup:
+            print(x)
+        if why:
+            sys.exit(f"прогон не начат: {why}")
+        for it in items:
+            if it["skip"] is not None:
+                row = {"id": it["id"], "ep": it["id"], "name": it["name"], "result": "не выполнено агентом", "note": it["skip"], "evidence": []}
+                rows.append(row)
+                with (out / "verdicts.jsonl").open("a") as f:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                print(f"{row['id']}: {row['result']} ({row['note'][:150]})")
+                continue
+            for attempt in range(1, (a.repeat or a.retries + 1) + 1):
+                ep_id = it["id"] if attempt == 1 else f"{it['id']}-{attempt}"
+                t0 = time.time()
+                v, usage = episode(run, common, it, a, ep_id)
+                row = {"id": it["id"], "ep": ep_id, "attempt": attempt, "name": it["name"], **v, **usage,
+                       "sec": round(time.time() - t0)}
+                rows.append(row)
+                with (out / "verdicts.jsonl").open("a") as f:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                res = verify.verify_run(out, a.task, write=False)[it["id"]]
+                print(f"{ep_id}: агент {row['result']} ({row.get('check', '-')}, {row.get('sec', 0)} с); "
+                      f"правила {res['attempts'][-1][2]}; итог {res['final']}. {row.get('note', '')[:120]}")
+                fin = res["final"]
+                # повтор: пункт не решён и ещё может решиться (после «fail» - воспроизвести, конфликт - стоп)
+                results = [x[2] for x in res["attempts"]]
+                if not a.repeat and (fin in ("принято", "дефект", "поведение не из задания") or ("подтверждено" in results and "fail по правилам" in results)):
+                    break
+    finally:
+        report(out, title, a, rows, run.steps)
+        if rows:
+            res = verify.verify_run(out, a.task)
+            print(f"итог: {verify.summary_line(res)}\nсверка: {out / 'verify.md'}")
+            print(f"отметки run_stats: {verify.mark_run(out, a.task)}")
+            if not a.no_audit:
+                rc, txt = run.sh([sys.executable, str(HERE / "audit.py"), str(out), "--task", str(a.task)], 1800)
+                print(txt.splitlines()[-1] if txt else f"audit.py rc={rc}")
+        if not a.keep_session:
+            print(run.lib("session.sh", "down", timeout=120)[1])
+        print(f"отчёт: {out / 'report.md'}")
+
+
+if __name__ == "__main__":
+    main()
