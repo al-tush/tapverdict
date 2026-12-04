@@ -17,10 +17,14 @@ The core does not import the adapter directly: it reads `config.py` and calls `p
 1. `emu/session.sh up` takes the lock, starts the emulator from a snapshot if needed and records the state of the
    app repository.
 2. `tapverdict/agent.py` builds or installs the app and compares the logged build hash with the source tree.
-3. `tapverdict/prep.py` brings the app to the starting state without a model.
+3. `tapverdict/prep.py` brings the app to the starting state without a model. Before an item the harness may run
+   its own preparation steps (network, font scale, adapter steps); what they change is restored before the next
+   item and at the end of the run.
 4. Each task item is a separate episode with a clean context. The model acts only through tools; every call is
    written to a step journal by the harness.
-5. `tapverdict/verify.py` decides each item. An undecided item is repeated.
+5. After the model's verdict the harness captures the screen, UI tree, bottom of the screen and episode log when the
+   item's clauses need them. `tapverdict/verify.py` decides each item. An undecided item is repeated. An item whose
+   preparation failed is not judged.
 6. `tapverdict/audit.py` builds a package for a human to review afterwards.
 7. `emu/session.sh down` stops processes, releases the lock and reports files changed in the app repository.
 
@@ -36,7 +40,7 @@ deterministic signal exists, it replaces the models.
 ## Plugin points
 
 Agent actions with their step checks, required actions of an item, conditions of the `Сверка:` line, signals used
-instead of a model, preparation steps, parameters from the task header.
+instead of a model, preparation steps and their restore, parameters from the task header.
 
 ## Emulator lock
 

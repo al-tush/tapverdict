@@ -10,7 +10,7 @@
                                    которого в журнале шага есть pop) - pop с prev: <экран>
                                    (корень - «/»); число возвратов = числу условий
     look «<часть вопроса>» = yes|no  все шаги look с таким вопросом (без учёта регистра) дали этот
-                                   ответ, и такой шаг есть; при условиях возврата - только look после
+                                   ответ, и такой шаг есть (ответ не yes/no - «сомнительно»); при условиях возврата - только look после
                                    первого возврата на последний экран из них
     pop корневого маршрута («pop /») возвратом не считается - «частично»
     возврат на экран T (не «/»): T должен открываться в эпизоде (push T) до возврата, иначе «частично»;
@@ -332,8 +332,13 @@ def check_clauses(ep, clauses, run=None, cache=None):
                     else:
                         answers.append(a)
                         shown.append(f"{st['step']}={a} ({src}; глаза {eye}{' - РАСХОЖДЕНИЕ' if eye in ('yes', 'no') and eye != a else ''})")
-                ok = all(a == want_ans for a in answers)
-                res.append(("ok" if ok else "wrong", f"look «{m.group(1)}»: {', '.join(shown)} (ждали {want_ans})"))
+                # не yes/no (глаза разошлись, снимка нет) - ответа нет: не провал, а «сомнительно»;
+                # хоть один определённый обратный ответ - провал
+                if any(a in ("yes", "no") and a != want_ans for a in answers):
+                    status = "wrong"
+                else:
+                    status = "ok" if all(a == want_ans for a in answers) else "weak"
+                res.append((status, f"look «{m.group(1)}»: {', '.join(shown)} (ждали {want_ans})"))
         elif _clause(c):
             fn, cm = _clause(c)
             res.append(fn(ep, cm, run, {} if cache is None else cache))
