@@ -4,7 +4,7 @@
 #   log.sh mark [имя]                          поставить метку (по умолчанию «m»)
 #   log.sh since [имя] [--grep RE] [--all] [--max N]
 #       новые строки с метки: по умолчанию только события (переходы, запросы, ошибки);
-#       --all - все строки; query-параметры URL маскируются
+#       --all - все строки; query-параметры URL маскируются; --full - строки целиком (без обрезки до 200)
 #   log.sh count P1,P2,... [--since имя]       сколько раз встретился каждый шаблон
 #   log.sh hosts [--since имя]                 хосты запросов: какой стенд
 #   log.sh errors [--since имя]                ответы не 2xx, http-error, исключения
@@ -15,10 +15,10 @@ source "$(dirname "$0")/lib.sh"
 need_serial
 
 cmd=${1:-}; shift || true
-name=m; re=""; all=0; max=40; since=""; pats=""
+name=m; re=""; full=0; all=0; max=40; since=""; pats=""
 while [ $# -gt 0 ]; do
     case $1 in
-        --grep) re=$2; shift ;; --all) all=1 ;; --max) max=$2; shift ;;
+        --grep) re=$2; shift ;; --all) all=1 ;; --full) full=1 ;; --max) max=$2; shift ;;
         --since) since=$2; shift ;;
         -*) die "неизвестный аргумент $1" ;;
         *) if [ "$cmd" = count ] && [ -z "$pats" ]; then pats=$1; else name=$1; fi ;;
@@ -38,7 +38,12 @@ since)
     if [ $all = 0 ]; then out=$(grep -E "${re:-$EVENTS_RE}" <<<"$out"); elif [ -n "$re" ]; then out=$(grep -E "$re" <<<"$out"); fi
     shown=$(grep -c . <<<"$out")
     echo "с метки $name: строк $total, отобрано $shown$([ "$shown" -gt "$max" ] && echo ", показаны последние $max")"
-    [ "$shown" -gt 0 ] && mask_query <<<"$out" | cut -c1-200 | tail -n "$max"
+    if [ $full = 1 ]; then
+        # побайтово: на кириллице и обрезанных logcat символах sed в UTF-8 обрывает выгрузку
+        [ "$shown" -gt 0 ] && LC_ALL=C sed -E 's/\?[^ ]+/?<…>/g' <<<"$out" | tail -n "$max"
+    else
+        [ "$shown" -gt 0 ] && mask_query <<<"$out" | cut -c1-200 | tail -n "$max"
+    fi
     ;;
 count)
     [ -n "$pats" ] || die "шаблоны: count P1,P2"

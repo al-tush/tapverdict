@@ -4,7 +4,8 @@
   api.required(fn)     fn(item, ep) -> [(статус, заметка)]: чего по тексту пункта не сделано
   api.clause(re, fn)   условие строки «Сверка:»: fn(ep, match, run, cache) -> (статус, текст)
   api.look_signal(substr, fn)   признак вместо глаз: fn(step, run) -> (yes|no|None, источник)
-  api.prep(op, ...)    шаг подготовки
+  api.prep(op, ...)    шаг подготовки (в «## Подготовка» и в строке пункта)
+  api.restore(fn)      fn(h): вернуть состояние, изменённое шагами адаптера
   api.task_options     fn(шапка задания) -> dict параметров сверки
 Статусы: ok | wrong | other | weak | partial.
 """
@@ -35,6 +36,7 @@ class Registry:
         self.clauses = []
         self.look_signals = []
         self.preps = {}
+        self.restores = []
         self.ready_texts = []
         self.weak_marks = []
         self.pushes = []          # fn(step) -> маршрут, открытый действием, или None
@@ -57,6 +59,9 @@ class Registry:
 
     def look_signal(self, substr, fn):
         self.look_signals.append((substr, fn))
+
+    def restore(self, fn):
+        self.restores.append(fn)
 
     def prep(self, op, parse, run, stage="after_launch"):
         self.preps[op] = Prep(parse, run, stage)

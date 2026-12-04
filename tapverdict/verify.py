@@ -16,6 +16,13 @@
     возврат на экран T (не «/»): T должен открываться в эпизоде (push T) до возврата, иначе «частично»;
     pop самого T - не возврат на него, «частично»
     человек: <что проверить>       правилами не проверяется - пункт не выше «частично»
+    экран и лог после вердикта модели (снимает обвязка, шаги final, bottom, final_log):
+    якорь «T»                      экран тот, что нужен; нет T - остальные условия экрана не выше «частично»
+    на экране «T» / внизу «T»      T есть в дереве UI или OCR снимка (внизу - после прокрутки до конца)
+    нет на экране «T»              T нет ни на одном из этих снимков
+    порядок «A» → «B» → …          сверху вниз по дереву UI
+    в логе «S» / нет в логе «S»    подстрока в логе эпизода; «… после «M»» - только после первой строки с M
+    (при несовпавшем якоре условия лога тоже не выше «частично»)
     остальные условия - из плагинов
   Переходы после ui key/tap пишет в шаг обвязка (поле nav), не модель.
 Итог попытки (эпизода): подтверждено (все правила ok, агент pass), fail по правилам (wrong), иное поведение
@@ -134,6 +141,89 @@ def _clause(c):
     return None
 
 
+SCREEN_RE = re.compile(r"(якорь|на экране|внизу|нет на экране) «([^»]+)»$")
+ORDER_RE = re.compile(r"порядок ((?:«[^»]+»(?: → )?){2,})$")
+LOG_RE = re.compile(r"(в логе|нет в логе) «([^»]+)»(?: после «([^»]+)»)?$")
+
+
+def needs_screen(clauses):
+    return any(SCREEN_RE.match(c) or ORDER_RE.match(c) for c in clauses)
+
+
+def needs_bottom(clauses):
+    return any(c.startswith("внизу ") for c in clauses)
+
+
+def needs_log(clauses):
+    return any(LOG_RE.match(c) for c in clauses)
+
+
+def _screen(ep, run, tool):
+    """(узлы дерева, текст всех подписей и OCR) снимка обвязки; None - снимка нет."""
+    step = next((s for s in reversed(ep) if s["tool"] == tool), None)
+    if step is None:
+        return None
+    dump = load_dump(run, step)
+    nodes = dump["nodes"] if dump else []
+    labels = [_norm(n["label"].replace(" / ", " ")) for n in nodes if n["label"]]
+    ocr = _norm(shot_ocr(run, step))
+    return (nodes, labels, ocr) if labels or ocr else None
+
+
+def _has(screen, text):
+    t = _norm(text)
+    return any(t in label for label in screen[1]) or t in screen[2]
+
+
+def check_state(ep, c, run, anchor_ok):
+    """(статус, текст) по условию экрана или лога; None - условие не из этих."""
+    m = LOG_RE.match(c)
+    if m:
+        step = next((s for s in reversed(ep) if s["tool"] == "final_log"), None)
+        path = Path(run) / step["log"] if step and run else None
+        if not path or not path.is_file() or step["rc"] != 0:
+            return "partial", f"{c}: лога эпизода нет"
+        if not anchor_ok:
+            return "partial", f"{c}: не сверено, экран не тот (якорь)"
+        text = path.read_text()
+        if m.group(3):
+            at = text.find(m.group(3))
+            if at < 0:
+                return "partial", f"{c}: в логе нет отметки «{m.group(3)}»"
+            text = text[at:]
+        found = m.group(2) in text
+        return ("ok" if found == (m.group(1) == "в логе") else "wrong",
+                f"{c}: строка {'есть' if found else 'не найдена'} ({step['step']})")
+    m, order = SCREEN_RE.match(c), ORDER_RE.match(c)
+    if not m and not order:
+        return None
+    top, bottom = _screen(ep, run, "final"), _screen(ep, run, "bottom")
+    kind = m.group(1) if m else "порядок"
+    need = bottom if kind == "внизу" else top
+    if need is None:
+        return "partial", f"{c}: снимка экрана нет"
+    if kind == "якорь":
+        return ("ok" if _has(top, m.group(2)) else "partial"), f"{c}: {'есть' if _has(top, m.group(2)) else 'нет - не тот экран'}"
+    if not anchor_ok:
+        return "partial", f"{c}: не сверено, экран не тот (якорь)"
+    if order:
+        names = re.findall(r"«([^»]+)»", order.group(1))
+        ys = []
+        for name in names:
+            hit = [n["y0"] for n in top[0] if _norm(name) in _norm(n["label"].replace(" / ", " "))]
+            if not hit:
+                return "partial", f"{c}: «{name}» нет в дереве UI"
+            ys.append(min(hit))
+        ok = all(a < b for a, b in zip(ys, ys[1:]))
+        return ("ok" if ok else "wrong"), f"{c}: y = {ys}"
+    text = m.group(2)
+    if kind == "нет на экране":
+        found = _has(top, text) or (bottom is not None and _has(bottom, text))
+        return ("wrong" if found else "ok"), f"{c}: {'есть' if found else 'нет'}"
+    found = _has(need, text)
+    return ("ok" if found else "wrong"), f"{c}: {'есть' if found else 'не найдено'}"
+
+
 def check_clauses(ep, clauses, run=None, cache=None):
     """[(статус, текст)] по условиям строки «Сверка:»."""
     res = []
@@ -207,8 +297,17 @@ def check_clauses(ep, clauses, run=None, cache=None):
         hit = [st for st, k, pop in backs if bare(re.search(r"\(prev: ([^)]*)\)", pop).group(1)) == target]
         look_from = hit[0] if hit else "нет"
     order = {s["step"]: i for i, s in enumerate(ep)}
+    anchor_ok = True
+    for c in clauses:
+        m = SCREEN_RE.match(c)
+        if m and m.group(1) == "якорь":
+            anchor_ok &= (check_state(ep, c, run, True) or ("partial",))[0] == "ok"
     for c in clauses:
         if c.startswith("возврат"):
+            continue
+        state = check_state(ep, c, run, anchor_ok)
+        if state:
+            res.append(state)
             continue
         m = LOOK_RE.match(c)
         if m:

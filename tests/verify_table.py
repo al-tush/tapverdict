@@ -6,7 +6,10 @@
 
 Без сети, эмулятора и адаптера.
 """
+import json
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -133,6 +136,37 @@ def clause_cases():
     return bad
 
 
+def state_cases():
+    """Условия экрана и лога: снимок, дерево и лог эпизода - во временном каталоге."""
+    run = Path(tempfile.mkdtemp())
+    node = lambda label, y: {"label": label, "cls": "View", "click": False, "x0": 0, "y0": y, "x1": 9, "y1": y + 5}
+    for name, labels in (("top", [("Заголовок", 10), ("Первый / блок", 100), ("Второй", 200)]), ("low", [("Хвост", 50)])):
+        (run / f"{name}.png").write_bytes(b"")
+        (run / f"{name}.ocr.txt").write_text("")
+        (run / f"{name}.ui.json").write_text(json.dumps({"w": 9, "h": 900, "nodes": [node(*x) for x in labels]}))
+    (run / "ep.log").write_text("status=500 done")
+    ep = [{"step": "x.1", "tool": "final", "args": {}, "out": "", "rc": 0, "shots": ["top.png"]},
+          {"step": "x.2", "tool": "bottom", "args": {}, "out": "", "rc": 0, "shots": ["low.png"]},
+          {"step": "x.3", "tool": "final_log", "args": {}, "out": "", "rc": 0, "log": "ep.log"}]
+    cases = [
+        (["на экране «первый блок»", "на экране «Хвост»"], ["ok", "wrong"]),
+        (["внизу «Хвост»", "нет на экране «Хвост»", "нет на экране «Третий»"], ["ok", "wrong", "ok"]),
+        (["порядок «Первый» → «Второй»", "порядок «Второй» → «Первый»", "порядок «Первый» → «Нет»"], ["ok", "wrong", "partial"]),
+        (["якорь «Другой экран»", "нет на экране «Третий»"], ["partial", "partial"]),
+        (["в логе «status=500»", "нет в логе «status=500»", "в логе «status=0»"], ["ok", "wrong", "wrong"]),
+        (["в логе «done» после «status»", "нет в логе «status» после «done»", "в логе «done» после «нет такой»"], ["ok", "ok", "partial"]),
+        (["якорь «Другой экран»", "нет в логе «status=500»"], ["partial", "partial"]),
+    ]
+    bad = 0
+    for clauses, want in cases:
+        got = [st for st, _ in verify.check_clauses(ep, clauses, run)]
+        bad += got != want
+        if got != want or "-v" in sys.argv:
+            print(f"{'ok ' if got == want else 'НЕ '} экран/лог {clauses}: ждали {want}, получили {got}")
+    shutil.rmtree(run)
+    return bad, len(cases)
+
+
 def final_cases():
     from verify import item_final
     bad = 0
@@ -145,9 +179,10 @@ def final_cases():
 
 
 def main():
-    bad = look_cases() + clause_cases() + final_cases()
-    total = len(LOOK_CASES) + len(CLAUSE_CASES) + len(FINAL_CASES)
-    print(f"таблица ядра (look + сверка + итог пункта): строк {total}, не тот статус {bad}")
+    state_bad, state_total = state_cases()
+    bad = look_cases() + clause_cases() + final_cases() + state_bad
+    total = len(LOOK_CASES) + len(CLAUSE_CASES) + len(FINAL_CASES) + state_total
+    print(f"таблица ядра (look + сверка + экран и лог + итог пункта): строк {total}, не тот статус {bad}")
     sys.exit(1 if bad else 0)
 
 

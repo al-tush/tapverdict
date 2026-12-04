@@ -8,7 +8,7 @@
 #   app.sh reload | restart     hot reload / hot restart, ждать Reloaded/Restarted в run.log
 #       только для людей: define не меняется, строка "Build commit:" перестаёт соответствовать коду
 #   app.sh stop                 остановить flutter run этой сессии
-#   app.sh build [--flavor f] [--env dev|prod] [--release] [--checks]
+#   app.sh build [--flavor f] [--env dev|prod] [--release] [--checks] [-t tool/x_main.dart]
 #       flutter build apk; --checks: разрешение и файлы из конфига в APK, выравнивание 16 КБ, размер
 #   app.sh install <apk> [--uninstall]
 #       adb install -r, проверить, что пакет действительно стоит. Несовместимая подпись - стоп с
@@ -140,7 +140,7 @@ stop)
 build)
     before=$(git -C "$REPO" status --porcelain)
     t_build=$(date +%s)
-    ( cd "$REPO" && "$FLUTTER" build apk "${defines[@]}" ) > "$ART/build.log" 2>&1
+    ( cd "$REPO" && "$FLUTTER" build apk "${defines[@]}" ${target:+-t "$target"} ) > "$ART/build.log" 2>&1
     rc=$?
     [ "$(git -C "$REPO" status --porcelain)" = "$before" ] && tree=чистое || tree="ИЗМЕНИЛОСЬ сборкой (git status)"
     [ $rc = 0 ] || { say "FAIL build rc=$rc: $(strip_ansi < "$ART/build.log" | grep -m3 -E 'error|Error|FAILURE' | tr '\n' ' ')"; echo "лог $ART/build.log"; exit 1; }

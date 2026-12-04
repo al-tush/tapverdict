@@ -5,6 +5,8 @@
   installed                 пакет стоит (pm path); подразумевается всегда
   grant <разрешение>        pm grant до запуска: camera, notifications, location
   deny <разрешение>         отказ без системного запроса (pm revoke + флаг user-fixed)
+  network on|off            Wi-Fi и мобильные данные эмулятора
+  font_scale <число>        системный масштаб шрифта
   остальные команды - из плагинов адаптера
 Порядок фиксированный: installed → grant/deny → запуск с нуля → шаги плагинов after_launch →
 оверлеи → шаги плагинов after_overlays → главная.
@@ -12,8 +14,11 @@
 главной снимает корневой маршрут (белый экран).
 
   prep.py <задание.md> [--dry]      (под emu_session.sh run: нужен ANDROID_SERIAL)
+  prep.py --item "<команда>"        один шаг перед пунктом, приложение не перезапускается
+  prep.py --restore                 вернуть сеть, шрифт и то, что меняли шаги адаптера
 Вывод - строка на действие, последняя «prep ok» или «prep FAIL: …» (rc 1).
 """
+import os
 import re
 import subprocess
 import sys
@@ -33,6 +38,28 @@ class Fail(Exception):
     pass
 
 
+FONT_RE = re.compile(r"\d(\.\d+)?$")
+
+
+def parse_line(line):
+    """(команда, аргументы) по строке подготовки; Fail - не разобрана."""
+    parts = line.split()
+    op, args = parts[0], parts[1:]
+    if op == "installed" and not args:
+        pass
+    elif op in ("grant", "deny") and len(args) == 1 and args[0] in PERMS:
+        pass
+    elif op == "network" and args in (["on"], ["off"]):
+        pass
+    elif op == "font_scale" and len(args) == 1 and FONT_RE.match(args[0]):
+        pass
+    elif op in REG.preps and (parsed := REG.preps[op].parse(args)) is not None:
+        args = parsed
+    else:
+        raise Fail(f"не разобрана строка подготовки: {line!r}")
+    return op, args
+
+
 def parse(path):
     text = Path(path).read_text()
     m = re.search(r"^## Подготовка\s*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
@@ -45,17 +72,7 @@ def parse(path):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split()
-        op, args = parts[0], parts[1:]
-        if op == "installed" and not args:
-            pass
-        elif op in ("grant", "deny") and len(args) == 1 and args[0] in PERMS:
-            pass
-        elif op in REG.preps and (parsed := REG.preps[op].parse(args)) is not None:
-            args = parsed
-        else:
-            raise Fail(f"не разобрана строка подготовки: {line!r}")
-        cmds.append((op, args))
+        cmds.append(parse_line(line))
     return cmds
 
 
@@ -166,6 +183,76 @@ def close_overlays():
             say(f"оверлей «{text}» закрыт ({k})")
 
 
+def state_file():
+    """Что менялось на устройстве и подлежит возврату: переживает отдельные вызовы prep.py."""
+    return Path(os.environ.get("ART") or "/tmp") / "restore.txt"
+
+
+def remember(what):
+    with state_file().open("a") as f:
+        f.write(what + "\n")
+
+
+def network(state):
+    if state == "off":
+        remember("network")
+    for kind in ("wifi", "data"):
+        sh("svc", kind, "disable" if state == "off" else "enable")
+    time.sleep(3 if state == "off" else 6)
+    say(f"network {state}")
+
+
+def font_scale(value):
+    if value != "1.0":
+        remember("font_scale")
+    sh("settings", "put", "system", "font_scale", value)
+    time.sleep(2)
+    say(f"font_scale {value}")
+
+
+def restore():
+    f = state_file()
+    changed = set(f.read_text().split()) if f.is_file() else set()
+    if "network" in changed:
+        network("on")
+    if "font_scale" in changed:
+        font_scale("1.0")
+    for fn in REG.restores:
+        fn(sys.modules[__name__])
+    f.unlink(missing_ok=True)
+
+
+def apply_device(op, args):
+    """Шаги ядра, одинаковые в подготовке прогона и пункта; True - команда обработана."""
+    if op in ("grant", "deny"):
+        for p in PERMS[args[0]]:
+            pkg = config.load().package
+            if op == "grant":
+                sh("pm", "grant", pkg, p)
+            else:
+                sh("pm", "revoke", pkg, p)
+                sh("pm", "set-permission-flags", pkg, p, "user-set", "user-fixed")
+        say(f"{op} {args[0]}")
+    elif op == "network":
+        network(args[0])
+    elif op == "font_scale":
+        font_scale(args[0])
+    else:
+        return op == "installed"
+    return True
+
+
+def run_item(op, args):
+    if apply_device(op, args):
+        return
+    plug = REG.preps[op]
+    if plug.stage == "after_overlays":
+        # как в подготовке прогона: после холодного старта дерево UI бывает пустым десятки секунд
+        settle()
+        close_overlays()
+    plug.run(sys.modules[__name__], args if plug.stage == "after_launch" else [args])
+
+
 def run(cmds):
     pkg = config.load().package
     h = sys.modules[__name__]
@@ -174,18 +261,14 @@ def run(cmds):
     ver = re.search(r"versionName=(\S+)", sh("dumpsys", "package", pkg))
     say(f"installed: {pkg} {ver.group(1) if ver else '?'}")
     for op, args in cmds:
-        if op == "grant":
-            for p in PERMS[args[0]]:
-                sh("pm", "grant", pkg, p)
-            say(f"grant {args[0]}")
-        elif op == "deny":
-            for p in PERMS[args[0]]:
-                sh("pm", "revoke", pkg, p)
-                sh("pm", "set-permission-flags", pkg, p, "user-set", "user-fixed")
-            say(f"deny {args[0]}")
+        if op in ("grant", "deny"):
+            apply_device(op, args)
     sh("am", "force-stop", pkg)
     sh("am", "start", "-n", f"{pkg}/{config.load().activity}")
     say(f"запуск: {settle()}")
+    for op, args in cmds:
+        if op in ("network", "font_scale"):
+            apply_device(op, args)
     for op, args in cmds:
         if op in REG.preps and REG.preps[op].stage == "after_launch":
             REG.preps[op].run(h, args)
@@ -203,6 +286,13 @@ def main():
         sys.exit(__doc__)
     plugins.load()
     try:
+        if sys.argv[1] == "--restore":
+            restore()
+            return
+        if sys.argv[1] == "--item":
+            run_item(*parse_line(sys.argv[2]))
+            say("prep ok")
+            return
         cmds = parse(sys.argv[1])
         if "--dry" in sys.argv:
             for op, args in cmds:

@@ -79,6 +79,12 @@ Open the first item, then press Back. Expected: the list.
 
 The `Сверка:` line is read by the verifier and hidden from the model.
 
+Commands without `ui` in an item line `Подготовка пункта:` are preparation steps (`network on|off`,
+`font_scale <x>`, adapter steps); whatever they change is restored before the next item and at the end.
+Screen and log clauses of `Сверка:` (`якорь`, `на экране`, `внизу`, `нет на экране`, `порядок`, `в логе`,
+`нет в логе`, optionally `после «marker»`) are checked on a state captured after the model's verdict; see the header of `tapverdict/verify.py`.
+`check agent --build --target <file>` builds with another entry point.
+
 ## What the app must log
 
 Patterns can be overridden in the config.

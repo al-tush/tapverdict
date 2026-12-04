@@ -25,6 +25,8 @@ verify.md и пакет аудита audit.md (audit.py: снимки, опис�
 --apk - установка; затем сверка строки лога «Build commit:» с хешем дерева приложения (tree_hash_cmd) -
 не совпало - прогон не начинается; затем prep.py по разделу «## Подготовка» задания.
 
+Команды без «ui» в этой строке - шаги подготовки (prep.py --item: network, font_scale, шаги плагинов);
+перед каждым эпизодом и в конце прогона изменённое ими возвращается (prep.py --restore).
 Строка пункта «Подготовка пункта: ui tap «<текст>» [→ push <Экран>]; ui key <KEY> …» - обвязка исполняет её
 после сброса, до модели (модель строку не видит, видит итог). «→ push <Экран>» - ожидаемый переход по логу;
 нет его после 2 попыток - эпизод blocked (обвязка). Шаги пишутся как ui с args.by = «обвязка» (nav для verify.py).
@@ -36,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -279,6 +282,14 @@ class Runner:
         """«Подготовка пункта:» - ui-действия обвязки до модели. (ok, текст для модели, [шаги])."""
         lines, sids = [], []
         for c in cmds:
+            if not c.startswith("ui "):
+                rc, out = self.lib("session.sh", "run", "prep.py", "--item", c, timeout=300)
+                sid, _txt = self.step("prep", {"cmd": c, "by": "обвязка"}, rc, out)
+                sids.append(sid)
+                if rc != 0:
+                    return False, f"подготовка пункта: «{c}» не выполнено: {out[-200:]}", sids
+                lines.append(f"[шаг {sid}] {c} - выполнено")
+                continue
             m = PREP_RE.match(c)
             if not m:
                 return False, f"подготовка пункта: не разобрано «{c}»", sids
@@ -296,8 +307,47 @@ class Runner:
             lines.append(f"[шаг {sid}] ui {act} «{arg}» - выполнено" + (f", открыт экран {want}" if want else ""))
         return True, "\n".join(lines), sids
 
+    def restore(self):
+        rc, out = self.lib("session.sh", "run", "prep.py", "--restore", timeout=90)
+        if rc != 0:
+            print(f"ВНИМАНИЕ: восстановление: {out[-300:]}")
+
+    def snapshot(self, name):
+        """Снимок и дерево UI текущего экрана для verify.py; пути снимка в тексте шага."""
+        rc, out = self.lib("screen.sh", f"{name}{self.ep}", "--shot")
+        m = re.search(r"(/\S+\.png)", out)
+        if m:
+            self.sh([str(EMU / "session.sh"), "run", "sh", "-c", f'ui.py dump --json > "{m.group(1)[:-4]}.ui.json"'], 60)
+        return rc if m else 1, out
+
+    def final_state(self, clauses):
+        """Состояние после вердикта модели - по нему сверяются условия экрана и лога."""
+        if verify.needs_screen(clauses):
+            rc, out = self.snapshot("final")
+            self.step("final", {"by": "обвязка"}, rc, out)
+        if verify.needs_log(clauses):
+            rc, out = self.lib("log.sh", "since", f"ep{self.ep}", "--all", "--full", "--max", "20000", timeout=90)
+            path = self.out / "shots" / f"{self.ep}_final.log"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(out)
+            # код log.sh since - от последнего grep, а не признак сбоя: лог получен, если есть шапка выборки
+            got = 0 if out.startswith("с метки ") else 1
+            self.step("final_log", {"by": "обвязка"}, got, out[:300], {"log": f"shots/{path.name}"})
+        if verify.needs_bottom(clauses):
+            before = None
+            for _ in range(5):
+                self.lib("session.sh", "run", "ui.py", "swipe", "up", timeout=60)
+                time.sleep(1)
+                _, now = self.lib("session.sh", "run", "ui.py", "dump", timeout=60)
+                if now == before:
+                    break
+                before = now
+            rc, out = self.snapshot("bottom")
+            self.step("bottom", {"by": "обвязка"}, rc, out)
+
     def reset(self):
         """Перед эпизодом: приложение с нуля, на главной, метка лога."""
+        self.restore()
         self.sh([str(EMU / "session.sh"), "run", "sh", "-c", f'"$ADB" shell am force-stop {config.load().package}'], 30)
         rc, out = self.lib("app.sh", "start", timeout=90)
         # после холодного старта дерево uiautomator пустое до минуты - модели его не отдаём
@@ -319,7 +369,7 @@ def build_and_check(run, a):
     run.ep = "prep"
     apk = a.apk
     if a.build:
-        rc, out = run.lib("app.sh", "build", timeout=900)
+        rc, out = run.lib("app.sh", "build", *(["-t", a.target] if a.target else []), timeout=900)
         run.step("build", {}, rc, out)
         if rc != 0:
             return f"сборка не собралась: {out.splitlines()[-1] if out else rc}"
@@ -356,7 +406,7 @@ def build_and_check(run, a):
     run.setup.append(line)
     if not ok:
         return line + " - установленная сборка не из текущего дерева (пересобрать: --build)"
-    rc, out = run.lib("session.sh", "run", "prep.py", str(Path(a.task).resolve()), timeout=300)
+    rc, out = run.lib("session.sh", "run", "prep.py", str(Path(a.task).resolve()), timeout=400)
     run.step("prep", {}, rc, out)
     run.setup.append((out.splitlines() or ["prep: пусто"])[-1])
     if rc != 0:
@@ -426,7 +476,7 @@ def episode(run, common, item, a, ep_id):
     if item.get("prep"):
         ok, ptxt, prep_sids = run.item_prep(item["prep"])
         if not ok:
-            return {"result": "blocked", "evidence": [], "note": ptxt, "check": "обвязка"}, usage
+            return {"result": "не выполнено агентом", "evidence": [], "note": ptxt, "check": "обвязка"}, usage
         state += f"\n\nПодготовка пункта (сделала обвязка, повторять не нужно):\n{ptxt}"
     user = f"Общее:\n{common}\n\nПункт {item['id']}: {item['name']}\n{item['body']}\n\n{state}"
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
@@ -549,6 +599,7 @@ def main():
     ap.add_argument("--items")
     ap.add_argument("--apk")
     ap.add_argument("--build", action="store_true", help="сборка и установка из текущего дерева приложения")
+    ap.add_argument("--target", help="точка входа сборки для --build (путь от каталога приложения)")
     ap.add_argument("--max-turns", type=int, default=14)
     ap.add_argument("--num-ctx", type=int, default=16384, help="контекст модели-агента")
     ap.add_argument("--nudge-turn",type=int, default=0, help="на этом ходу напомнить про verdict (0 - нет)")
@@ -579,6 +630,8 @@ def main():
     if rc != 0:
         sys.exit(f"emu_session up: rc={rc}")
     rows = []
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("прогон остановлен (SIGTERM)"))
+    clauses = {k: v["clauses"] for k, v in verify.parse_task(a.task).items()}
     try:
         a.setup = run.setup
         why = build_and_check(run, a)
@@ -598,6 +651,8 @@ def main():
                 ep_id = it["id"] if attempt == 1 else f"{it['id']}-{attempt}"
                 t0 = time.time()
                 v, usage = episode(run, common, it, a, ep_id)
+                if v["result"] != "не выполнено агентом":
+                    run.final_state(clauses.get(it["id"], []))
                 row = {"id": it["id"], "ep": ep_id, "attempt": attempt, "name": it["name"], **v, **usage,
                        "sec": round(time.time() - t0)}
                 rows.append(row)
@@ -612,6 +667,7 @@ def main():
                 if not a.repeat and (fin in ("принято", "дефект", "поведение не из задания") or ("подтверждено" in results and "fail по правилам" in results)):
                     break
     finally:
+        run.restore()
         report(out, title, a, rows, run.steps)
         if rows:
             res = verify.verify_run(out, a.task)
