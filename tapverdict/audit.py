@@ -22,7 +22,7 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tapverdict import config, verify  # noqa: E402
+from tapverdict import config, verify, video  # noqa: E402
 from tapverdict.plugins import REG  # noqa: E402
 
 OLLAMA_CHAT = "http://127.0.0.1:11434/api/chat"
@@ -95,6 +95,8 @@ def main():
             steps = eps.get(ep_id, [])
             L += [f"### Попытка {ep_id}: правила - {st}, агент - {agent}", ""]
             L += [f"- {n}" for n in notes] + [""]
+            if clips := video.files(run, ep_id):
+                L += ["Видео: " + ", ".join(f"[{v}]({v})" for v in clips), ""]
             shots = [(s, p) for s in steps if s["tool"] in ("screen", "look", *REG.actions) for p in s.get("shots", [])]
             if shots:
                 L += [" ".join(f'<figure style="display:inline-block;margin:4px"><img src="{p}" width="200">'

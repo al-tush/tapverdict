@@ -25,7 +25,8 @@ The core does not import the adapter directly: it reads `config.py` and calls `p
 5. After the model's verdict the harness captures the screen, UI tree, bottom of the screen and episode log when the
    item's clauses need them. `tapverdict/verify.py` decides each item. An undecided item is repeated. An item whose
    preparation failed is not judged.
-6. `tapverdict/audit.py` builds a package for a human to review afterwards.
+6. `tapverdict/audit.py` builds a package for a human to review afterwards. With `agent --video` the report and the
+   package link to per-episode videos (`tapverdict/video.py`).
 7. `emu/session.sh down` stops processes, releases the lock and reports files changed in the app repository.
 
 ## Verdicts
@@ -45,7 +46,8 @@ instead of a model, preparation steps and their restore, parameters from the tas
 ## Emulator lock
 
 `emu/lock.sh` keeps voluntary locks in `~/.claude/emulator-locks` (override with `EMU_LOCK_DIR`), one directory per
-device, so parallel sessions do not drive the same emulator. A lock older than `EMU_TTL_MIN` (120) can be taken over.
+device, so parallel sessions do not drive the same emulator. A lock not renewed for `EMU_TTL_MIN` (120) minutes can be taken over.
+A repeated `acquire`, `touch` and every core script that works with the device renew it; bare `adb` calls do not.
 
 ## Regression
 

@@ -44,6 +44,8 @@ need_serial() {
     SERIAL=${ANDROID_SERIAL:-$(cat "$ART/serial" 2>/dev/null)}
     [ -n "$SERIAL" ] || die "устройство не выбрано: сначала session.sh up"
     [ "$(lock_owner "$SERIAL")" = "$OWNER" ] || die "замок на $SERIAL не мой (владелец: $(lock_owner "$SERIAL")); session.sh up"
+    # продление замка действием; сторонний lock_script может не знать touch
+    EMU_OWNER=$OWNER "$EMU_SH" touch "$SERIAL" >/dev/null 2>&1 || true
     export ANDROID_SERIAL=$SERIAL
 }
 

@@ -19,7 +19,7 @@ look - только вопросы из текста пункта (look: «…»
 verify.md и пакет аудита audit.md (audit.py: снимки, описание кейса, выжимка модели).
 
   agent.py --task <задание.md> [--model <модель>] [--eye <модель>] [--eye2 <модель>]
-               [--items 1,2] [--build | --apk <путь>] [--max-turns 14] [--retries 2] [--keep-session] [--dry]
+               [--items 1,2] [--build | --apk <путь>] [--max-turns 14] [--retries 2] [--video] [--keep-session] [--dry]
 
 До пунктов, без модели: --build (app.sh build, сбой сборки - прогон не начинается) или
 --apk - установка; затем сверка строки лога «Build commit:» с хешем дерева приложения (tree_hash_cmd) -
@@ -34,6 +34,7 @@ verify.md и пакет аудита audit.md (audit.py: снимки, опис�
 Вывод: <runs_dir>/<время>/steps.jsonl, verdicts.jsonl, report.md. Запуск вне песочницы (adb, ollama).
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -50,7 +51,7 @@ HERE = Path(__file__).resolve().parent
 CORE = HERE.parent
 EMU = CORE / "emu"
 sys.path.insert(0, str(CORE))
-from tapverdict import config, plugins, verify  # noqa: E402
+from tapverdict import config, plugins, verify, video  # noqa: E402
 from tapverdict.ollama import CHAT as OLLAMA_CHAT, ask as ask_vlm, img_b64  # noqa: E402
 from tapverdict.plugins import REG  # noqa: E402
 
@@ -577,6 +578,9 @@ def report(out, title, a, rows, steps_file):
         L.append(f"| {r.get('ep', r['id'])} {r['name']} | {r['result']} | {r.get('check', '-')} | {r.get('turns', '-')} | {r.get('sec', '-')} | {r.get('note', '').replace('|', '/')} |")
     if getattr(a, "setup", None):
         L += ["", "## Сборка и подготовка", ""] + [f"- {x}" for x in a.setup]
+    videos = [f"- {r['ep']}: [{v}]({v})" for r in rows if "ep" in r for v in video.files(out, r["ep"])]
+    if videos:
+        L += ["", "## Видео", ""] + videos
     L += ["", "## Доказательства", ""]
     for r in rows:
         for e in r.get("evidence", []):
@@ -606,6 +610,7 @@ def main():
     ap.add_argument("--no-repeat", action="store_true", help="не выполнять повторный вызов с теми же аргументами (кроме screen, look, ui)")
     ap.add_argument("--repeat", type=int, default=0, help="замер: каждый пункт ровно N раз вместо повторов до решения")
     ap.add_argument("--no-audit", action="store_true", help="не запускать audit.py в конце")
+    ap.add_argument("--video", action="store_true", help="писать видео каждого эпизода в runs/<время>/video/")
     ap.add_argument("--keep-session", action="store_true", help="не делать emu_session down в конце")
     ap.add_argument("--owner", default=f"{uuid.uuid4().hex[:8]}-emu-agent")
     ap.add_argument("--dry", action="store_true")
@@ -650,9 +655,11 @@ def main():
             for attempt in range(1, (a.repeat or a.retries + 1) + 1):
                 ep_id = it["id"] if attempt == 1 else f"{it['id']}-{attempt}"
                 t0 = time.time()
-                v, usage = episode(run, common, it, a, ep_id)
-                if v["result"] != "не выполнено агентом":
-                    run.final_state(clauses.get(it["id"], []))
+                rec = video.Recorder(run.sh, EMU / "session.sh", out, ep_id) if a.video else contextlib.nullcontext()
+                with rec:
+                    v, usage = episode(run, common, it, a, ep_id)
+                    if v["result"] != "не выполнено агентом":
+                        run.final_state(clauses.get(it["id"], []))
                 row = {"id": it["id"], "ep": ep_id, "attempt": attempt, "name": it["name"], **v, **usage,
                        "sec": round(time.time() - t0)}
                 rows.append(row)

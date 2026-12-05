@@ -9,7 +9,9 @@
                                    (вкл/выкл - у переключателей, флажков, радиокнопок); --json - с границами
                                    узлов и размером экрана (так пишется дамп для сверщика)
   ui.py find <текст>               элементы, где текст/content-desc/hint содержит подстроку (без учёта регистра)
-  ui.py tap <текст> [--nth N] [--exact]   тап по центру N-го найденного элемента
+                                   или идентификатор (Semantics(identifier) в resource-id) равен тексту.
+                                   hint пишет не всякий uiautomator: на образе API 34 атрибута нет, на 37 есть
+  ui.py tap <текст> [--nth N] [--exact] [--timeout 5]   тап по центру N-го найденного; ждёт появления
   ui.py tapxy <x> <y>
   ui.py type <текст> [--clear]     ввод в поле в фокусе; кириллица - через клавиатуру ADBKeyBoard (если выбрана)
   ui.py key <BACK|ENTER|HOME|...>
@@ -68,7 +70,8 @@ def nodes():
         if not m:
             continue
         x0, y0, x1, y1 = map(int, m.groups())
-        res.append({"label": label.replace("\n", " / "), "cls": n.get("class", "").split(".")[-1],
+        rid = n.get("resource-id", "")  # у нативных вида пакет:id/имя - не идентификатор приложения на Flutter
+        res.append({"id": "" if ":" in rid else rid, "label": label.replace("\n", " / "), "cls": n.get("class", "").split(".")[-1],
                     "click": n.get("clickable") == "true", "focused": n.get("focused") == "true",
                     "checked": (n.get("checked") == "true") if n.get("checkable") == "true" else None,
                     "x": (x0 + x1) // 2, "y": (y0 + y1) // 2, "w": x1 - x0, "h": y1 - y0,
@@ -78,12 +81,14 @@ def nodes():
 
 def find(text, exact=False):
     t = text.lower()
-    return [n for n in nodes() if n["label"] and ((n["label"].lower() == t) if exact else (t in n["label"].lower()))]
+    return [n for n in nodes() if n["id"].lower() == t
+            or (n["label"] and ((n["label"].lower() == t) if exact else (t in n["label"].lower())))]
 
 
 def fmt(i, n):
     state = "" if n["checked"] is None else (" вкл" if n["checked"] else " выкл")
-    return f"{i} | {n['label'][:90]} | {n['cls']}{state} | {'клик' if n['click'] else ''} | {n['x']},{n['y']}"
+    ident = f" | id={n['id']}" if n["id"] else ""
+    return f"{i} | {n['label'][:90]} | {n['cls']}{state} | {'клик' if n['click'] else ''} | {n['x']},{n['y']}{ident}"
 
 
 def main():
@@ -94,7 +99,7 @@ def main():
     ap.add_argument("--json", action="store_true", help="dump: JSON {w, h, nodes: [label, cls, click, x0, y0, x1, y1]}")
     ap.add_argument("--nth", type=int, default=0)
     ap.add_argument("--exact", action="store_true")
-    ap.add_argument("--timeout", type=float, default=20)
+    ap.add_argument("--timeout", type=float, help="wait: 20 с, tap: 5 с")
     ap.add_argument("--gone", action="store_true")
     ap.add_argument("--dist", type=float, default=0.5)
     ap.add_argument("--clear", action="store_true", help="type: очистить поле перед вводом (ADBKeyBoard)")
@@ -103,7 +108,7 @@ def main():
 
     if c == "dump":
         every = nodes()
-        ns = every if a.all else [n for n in every if n["label"] or n["click"]]
+        ns = every if a.all else [n for n in every if n["label"] or n["click"] or n["id"]]
         if a.json:  # для сверщика (verify.py): размер экрана - по корневому узлу, узлы с границами
             keys = ("label", "cls", "click", "x0", "y0", "x1", "y1")
             print(json.dumps({"w": every[0]["x1"] if every else 0, "h": every[0]["y1"] if every else 0,
@@ -119,7 +124,9 @@ def main():
         log(c, text=a.args[0], found=len(ns))
         sys.exit(0 if ns else 1)
     elif c == "tap":
-        ns = find(a.args[0], a.exact)
+        t0, limit = time.time(), 5 if a.timeout is None else a.timeout
+        while len(ns := find(a.args[0], a.exact)) <= a.nth and time.time() - t0 < limit:
+            time.sleep(0.5)
         if len(ns) <= a.nth:
             log(c, text=a.args[0], ok=False, found=len(ns))
             sys.exit(f"не найдено: {a.args[0]!r} (найдено {len(ns)})")
@@ -154,6 +161,7 @@ def main():
         adb("shell", "input", "swipe", str(w // 2), str(y0), str(w // 2), str(y1), "300")
         log(c, dir=a.args[0])
     elif c == "wait":
+        a.timeout = 20 if a.timeout is None else a.timeout
         t0 = time.time()
         while time.time() - t0 < a.timeout:
             present = bool(find(a.args[0], a.exact))
