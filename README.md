@@ -26,8 +26,7 @@ actions and the verifier do not depend on the app framework.
 No emulator, model or application needed:
 
 ```
-python3 tests/verify_table.py    # rule tables of the verifier, synthetic data
-tests/lock_test.sh               # emulator lock, adb is stubbed
+tests/run.sh                     # all tests; adb and models are stubbed
 ```
 
 ## Usage

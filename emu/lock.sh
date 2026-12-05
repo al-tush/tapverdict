@@ -93,6 +93,7 @@ case "$cmd" in
         [ -d "$d" ] || continue; s=$(basename "$d" .d)
         [ "$(field "$s" owner)" = "$OWNER" ] && rm -rf "$d" && echo "снят $s"
       done
+      exit 0  # чужой замок последним в списке - не ошибка
     fi ;;
   *) sed -n '2,10p' "$0"; exit 64 ;;
 esac

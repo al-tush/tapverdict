@@ -524,7 +524,8 @@ def episode(run, common, item, a, ep_id):
                 except json.JSONDecodeError:
                     args = {}
             if name == "verdict":
-                ev = [str(e).replace("шаг", "").strip() for e in args.get("evidence", [])]
+                raw = args.get("evidence") or []
+                ev = [str(e).replace("шаг", "").strip() for e in (raw if isinstance(raw, list) else [raw])]
                 bad = [e for e in ev if e not in sids]
                 if (bad or not ev) and retries == 0:
                     retries += 1

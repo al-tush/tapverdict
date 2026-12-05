@@ -173,14 +173,12 @@ class SecondPop(CleanReg):
     def statuses(self, *steps, clauses=None):
         return [s for s, _ in verify.check_clauses(numbered(*steps), clauses or self.CLAUSE)]
 
-    @unittest.expectedFailure
     def test_one_back_closing_two_screens_is_not_ok(self):
         # дефект: один BACK вернул на ListScreen и тут же закрыл и его (приложение уже на «/»).
         # verify.py check_clauses: `pops[0]` - остальные pop шага отбрасываются, итог ["ok"].
         got = self.statuses(self.OPEN, ui("key", "BACK", self.BACK_OK, nav("pop", "ListScreen", "/")))
         self.assertNotEqual(got, ["ok"])
 
-    @unittest.expectedFailure
     def test_one_back_closing_extra_sheet_after_return_is_not_ok(self):
         got = self.statuses(self.OPEN, ui("key", "BACK", self.BACK_OK, nav("pop", "ModalBottomSheetRoute<void>", "/")))
         self.assertNotEqual(got, ["ok"])
@@ -188,7 +186,7 @@ class SecondPop(CleanReg):
     def test_order_of_pops_in_one_step_decides(self):
         # те же два pop, но шторка первой: сверяется только она
         sheet = nav("pop", "ModalBottomSheetRoute<void>", "ItemScreen")
-        self.assertEqual(self.statuses(self.OPEN, ui("key", "BACK", sheet, self.BACK_OK)), ["wrong"])
+        self.assertEqual(self.statuses(self.OPEN, ui("key", "BACK", sheet, self.BACK_OK)), ["partial", "wrong"])
 
     def test_extra_pop_by_second_back_is_reported(self):
         got = self.statuses(self.OPEN, ui("key", "BACK", self.BACK_OK),

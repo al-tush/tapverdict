@@ -33,7 +33,8 @@ item = [i for i in items if i["id"] == a.ep.split("-")[0]][0]
 st = [json.loads(x) for x in (Path(a.run) / "steps.jsonl").read_text().splitlines() if x.strip()]
 st = [s for s in st if s["step"].rsplit(".", 1)[0] == a.ep]
 reset = next(s["out"] for s in st if s["tool"] == "reset")
-prep = "\n".join(s["out"] for s in st if s["args"].get("by") == "обвязка")
+prep = "\n".join(s["out"] for s in st if s["args"].get("by") == "обвязка"
+                 and s["tool"] not in ("final", "final_log", "bottom"))  # сняты после вердикта
 state = f"Состояние после сброса:\n{reset}"
 if prep:
     state += f"\n\nПодготовка пункта (сделала обвязка, повторять не нужно):\n{prep}"

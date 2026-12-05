@@ -256,7 +256,6 @@ class InputTest(Base):
 
     # НАЙДЕНО: ui.py, ветка type без ADBKeyBoard: adb shell склеивает аргументы и отдаёт их shell устройства,
     # а экранируется только пробел - «a&b», «x;y», «it's» разбираются shell-ом, а не вводятся.
-    @unittest.expectedFailure
     def test_type_ascii_shell_metacharacters_reach_input_verbatim(self):
         for text in ("a&b", "x;y", "it's"):
             self.calls.clear()
@@ -278,7 +277,6 @@ class InputTest(Base):
 
     # НАЙДЕНО: ui.py, swipe берёт первое «WxH» из `wm size` - при заданном Override size это физический
     # размер, а координаты input - в переопределённом.
-    @unittest.expectedFailure
     def test_swipe_uses_override_size(self):
         got = self.swipe("Physical size: 1000x2000\nOverride size: 500x1000\n", "up")
         self.assertEqual(("250", "750", "250", "250"), got[3:7])

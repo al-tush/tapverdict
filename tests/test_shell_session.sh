@@ -8,7 +8,7 @@ T=$(cd "$T" && pwd)
 SLEEPER=
 trap '[ -n "$SLEEPER" ] && kill "$SLEEPER" 2>/dev/null; rm -rf "$T"' EXIT
 
-bad=0; total=0; xfail=0
+bad=0; total=0
 check() { # что, ждали, получили
     total=$((total + 1))
     [ "$2" = "$3" ] || { echo "НЕ $1: ждали «$2», получили «$3»"; bad=$((bad + 1)); }
@@ -20,11 +20,6 @@ has() { # что, подстрока, текст
 hasnt() {
     total=$((total + 1))
     case $3 in *"$2"*) echo "НЕ $1: лишнее «$2» в «$3»"; bad=$((bad + 1)) ;; esac
-}
-known_bug() { # что, ждали, получили: ожидаемый сбой; прошло - пора заменить на check
-    total=$((total + 1))
-    if [ "$2" = "$3" ]; then echo "НЕ $1: ожидаемый сбой прошёл"; bad=$((bad + 1))
-    else xfail=$((xfail + 1)); echo "ожидаемый сбой: $1: ждали «$2», получили «$3»"; fi
 }
 
 S=$T/state; APP=$T/app; REPO=$T/repo; SDK=$T/home/Library/Android/sdk
@@ -171,9 +166,8 @@ has "down --kill: команда" "-s emulator-0000 emu kill" "$(cat "$S/calls")
 check "down --clean" no "$([ -e "$T/art" ] && echo yes || echo no)"
 "$SESSION" up --agent tester >/dev/null; "$SESSION" down >/dev/null
 out=$("$SESSION" up)
-# НАЙДЕНО: emu/lib.sh подставляет EMU_AGENT из $ART/agent, поэтому новый up без --agent после down
-# молча берёт агента прошлой сессии и не предупреждает.
-known_bug "up после down без --agent: строк с предупреждением" 1 "$(printf '%s\n' "$out" | grep -c 'не указан --agent')"
+# down забывает агента: следующий up без --agent предупреждает
+check "up после down без --agent: строк с предупреждением" 1 "$(printf '%s\n' "$out" | grep -c 'не указан --agent')"
 "$SESSION" down --clean >/dev/null
 
 # --- ready.sh: запускается из пустого каталога, эмулятор - заглушка
@@ -208,9 +202,8 @@ out=$("$ROOT/emu/ready.sh" --restore-posters); check "--restore-posters" "пос
 check "конфиг постеров возвращён" "$(cat "$T/posters.initial")" "$(cat "$RES")"
 config ""
 ready; check "ready без camera_blank - код" 0 $rc
-# НАЙДЕНО: emu/ready.sh, строка POSTER=…: camera_blank по умолчанию пуст, dirname "" = «.», basename "" = «»,
-# и эмулятору уходит table=<текущий каталог>/ вместо картинки (или вместо запуска без постера).
-known_bug "без camera_blank постером не должен быть каталог" no "$([ -d "${poster#table=}" ] && echo yes || echo no)"
+# без camera_blank постер не передаётся
+check "без camera_blank постером не должен быть каталог" no "$([ -d "${poster#table=}" ] && echo yes || echo no)"
 
 # --- up без запущенного эмулятора: ready.sh поднимает, затем замок на emulator-5554
 config ", camera_blank=\"$T/blank.png\""
@@ -221,5 +214,5 @@ check "up с подъёмом: замок" "owner=me" "$(head -1 "$T/locks/emula
 has "up --poster передан эмулятору" "table=$T/cwd/mine.png" "$(cat "$S/emulator.args")"
 "$SESSION" down --clean >/dev/null
 
-echo "session/ready: проверок $total, не прошло $bad, ожидаемых сбоев $xfail"
+echo "session/ready: проверок $total, не прошло $bad"
 [ $bad = 0 ]

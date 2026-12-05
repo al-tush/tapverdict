@@ -271,7 +271,6 @@ class Regress(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("подтверждено → сомнительно", out)
 
-    @unittest.expectedFailure
     def test_accept_uses_same_options_as_check(self):
         # дефект: regress.py, ветка --accept зовёт current(run) без записи эталона - «_opts» не применяются,
         # принятые итоги не совпадают с тем, что считает проверка, и разница остаётся после --accept
@@ -282,7 +281,6 @@ class Regress(unittest.TestCase):
         call_main(regress, "--accept", "reg")
         self.assertEqual(call_main(regress)[0], 0)
 
-    @unittest.expectedFailure
     def test_pipe_in_item_name_survives_init(self):
         # дефект: verify.write_md не экранирует «|» в названии пункта, regress.parse_md сдвигает колонки
         self.task.write_text(task_text(("1", "поиск | фильтр", "")))
@@ -348,7 +346,6 @@ class Replay(unittest.TestCase):
         self.assertTrue(reqs[0]["think"])
         self.assertEqual(reqs[0]["options"]["num_predict"], 7)
 
-    @unittest.expectedFailure
     def test_state_after_verdict_is_not_in_first_turn(self):
         # дефект: replay.py берёт все шаги с args.by = «обвязка», а так же помечены final/bottom/final_log,
         # снятые после вердикта: первый ход получает состояние из конца эпизода

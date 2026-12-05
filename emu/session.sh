@@ -131,6 +131,7 @@ down)
     for a in "$@"; do case $a in --kill) kill_emu=1 ;; --clean) clean=1 ;; *) die "неизвестный аргумент $a" ;; esac; done
     need_serial
     procs=0
+    rm -f "$ART/agent"  # следующий up без --agent не должен наследовать прежнего
     for p in "$ART"/pids/*.pid; do
         [ -f "$p" ] || continue
         pid=$(cat "$p")

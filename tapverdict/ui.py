@@ -25,6 +25,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -146,7 +147,8 @@ def main():
             b64 = base64.b64encode(text.encode()).decode()
             adb("shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64)
         elif text.isascii():
-            adb("shell", "input", "text", text.replace(" ", "%s"))
+            # аргументы adb shell разбирает shell устройства
+            adb("shell", "input", "text", shlex.quote(text.replace(" ", "%s")))
         else:
             sys.exit("кириллица: нужна клавиатура ADBKeyBoard (ime set com.android.adbkeyboard/.AdbIME)")
         log(c, text=text, ime=ime)
@@ -154,7 +156,8 @@ def main():
         adb("shell", "input", "keyevent", "KEYCODE_" + a.args[0].upper())
         log(c, key=a.args[0])
     elif c == "swipe":
-        size = re.search(r"(\d+)x(\d+)", adb("shell", "wm", "size"))
+        out = adb("shell", "wm", "size")
+        size = re.search(r"Override size: (\d+)x(\d+)", out) or re.search(r"(\d+)x(\d+)", out)
         w, h = int(size.group(1)), int(size.group(2))
         d = int(h * a.dist / 2)
         y0, y1 = (h // 2 + d, h // 2 - d) if a.args[0] == "up" else (h // 2 - d, h // 2 + d)

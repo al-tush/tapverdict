@@ -52,12 +52,7 @@ EMU_OWNER=a "$LOCK" release >/dev/null
 check "release без serial: свой снят" no "$([ -d "$EMU_LOCK_DIR/emulator-0000.d" ] && echo yes || echo no)"
 check "release без serial: чужой цел" yes "$([ -d "$EMU_LOCK_DIR/emulator-0002.d" ] && echo yes || echo no)"
 EMU_OWNER=a "$LOCK" acquire emulator-0000 t >/dev/null
-# НАЙДЕНО: lock.sh, release без serial: код выхода - результат проверки последнего замка в цикле; если он чужой,
-# свой снят, а код 1. Ожидаемый сбой: пройдёт - заменить на обычный check.
-EMU_OWNER=a "$LOCK" release >/dev/null; rc=$?
-total=$((total + 1))
-if [ $rc = 0 ]; then echo "НЕ release при чужом замке: ожидаемый сбой прошёл"; bad=$((bad + 1))
-else echo "ожидаемый сбой: release без serial при чужом замке последним в списке: ждали код 0, получили $rc"; fi
+EMU_OWNER=a "$LOCK" release >/dev/null; check "release при чужом замке последним - код 0" 0 $?
 rm -rf "$EMU_LOCK_DIR"/*.d
 
 devs

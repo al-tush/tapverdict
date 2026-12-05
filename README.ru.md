@@ -24,8 +24,7 @@ swiftc -O emu/vision_ocr.swift -o emu/vision_ocr
 Эмулятор, модель и приложение не нужны:
 
 ```
-python3 tests/verify_table.py    # таблицы правил сверщика на синтетических данных
-tests/lock_test.sh               # замок эмулятора, adb подменён заглушкой
+tests/run.sh                     # все тесты; adb и модели подменены заглушками
 ```
 
 ## Использование

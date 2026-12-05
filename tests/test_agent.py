@@ -539,7 +539,6 @@ class Episode(Base):
 
     # agent.py:527 - модель шлёт "evidence": null (схема требует массив, но локальная модель не обязана
     # её соблюдать). Ждём вердикт «без доказательств», получаем TypeError, обрывающий прогон.
-    @unittest.expectedFailure
     def test_null_evidence_does_not_crash(self):
         v, _, _ = self.episode(says(call("verdict", result="blocked", evidence=None, note="n")))
         self.assertEqual(v["result"], "blocked")

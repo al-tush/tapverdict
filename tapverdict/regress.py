@@ -74,7 +74,7 @@ def main():
     if "--accept" in sys.argv:
         i = sys.argv.index("--accept")
         run, only = sys.argv[i + 1], sys.argv[i + 2:]
-        cur = current(run)
+        cur = current(run, et.get(run))
         for iid, r in cur.items():
             if not only or iid in only:
                 et.setdefault(run, {})[iid] = {"final": r["final"], "attempts": r["attempts"]}

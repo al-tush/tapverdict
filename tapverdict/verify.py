@@ -13,6 +13,7 @@
                                    ответ, и такой шаг есть (ответ не yes/no - «сомнительно»); при условиях возврата - только look после
                                    первого возврата на последний экран из них
     pop корневого маршрута («pop /») возвратом не считается - «частично»
+    одно нажатие возврата закрыло больше одного маршрута (экран или шторку сверх нужного) - «частично»
     возврат на экран T (не «/»): T должен открываться в эпизоде (push T) до возврата, иначе «частично»;
     pop самого T - не возврат на него, «частично»
     человек: <что проверить>       правилами не проверяется - пункт не выше «частично»
@@ -241,6 +242,9 @@ def check_clauses(ep, clauses, run=None, cache=None):
             res.append(("partial", f"шаг {s['step']}: {kind} снял корневой маршрут (pop /) - лишнее нажатие агента"))
         if kind and pops:
             backs.append((s["step"], kind, pops[0]))
+            if len(pops) > 1:
+                res.append(("partial", f"шаг {s['step']}: лишние возвраты - одно нажатие {kind} закрыло {len(pops)}: "
+                                       f"{'; '.join(pops)}"))
         elif kind and not any(": pop / " in n for n in s["nav"]):
             nopop.append((s["step"], kind, len(backs)))
     has_nav = any("nav" in s for s in ep if s["tool"] == "ui")
@@ -492,7 +496,7 @@ def write_md(run, task, res):
          "| Пункт | Итог | Попытка | Агент | Сверка | Что сверено |", "|---|---|---|---|---|---|"]
     for iid, r in res.items():
         for i, (ep_id, agent, st, notes) in enumerate(r["attempts"]):
-            head = f"{iid} {r['name']}" if i == 0 else ""
+            head = f"{iid} {r['name']}".replace("|", "/") if i == 0 else ""
             fin = r["final"] if i == 0 else ""
             L.append(f"| {head} | {fin} | {ep_id} | {agent} | {st} | {'<br>'.join(n.replace('|', '/') for n in notes) or '-'} |")
     (run / "verify.md").write_text("\n".join(L) + "\n")
