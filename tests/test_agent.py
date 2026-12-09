@@ -57,6 +57,9 @@ class Device:
         self.fail = {}          # подстрока команды -> (rc, вывод)
         self.build_hash = TREE
         self.dumps = None       # очередь выводов ui.py dump
+        self.ime = "com.android.adbkeyboard/.AdbIME"
+        self.fill_result = (0, "fill 'Поиск': совпало; способ adbkeyboard, попыток 1\nFILL " + json.dumps(
+            {"status": "ok", "actual": "аспирин", "expect": "аспирин", "asserted": False, "how": "adbkeyboard", "tries": 1}))
         self.log_text = "с метки ep1\nstatus=ok done"
 
     def __call__(self, args, timeout=180):
@@ -93,6 +96,10 @@ class Device:
             Path(dst.group(1)).write_text(json.dumps(
                 {"w": 100, "h": 900, "nodes": [{"label": "Items", "y0": 1}]}))
             return 0, ""
+        if "ui.py fill" in line:
+            return self.fill_result
+        if "default_input_method" in line:
+            return 0, self.ime
         if "dumpsys input_method" in line:
             return 0, "  mInputShown=true"
         if "ui.py dump" in line:
@@ -695,6 +702,215 @@ Check.
         self.assertIn("rc=2", self.code)
         self.assertEqual(len(self.dev.calls), 1)
 
+
+SEARCH = "«аспирин» → «Поиск», поле №1"
+
+
+def input_item(*lines, **kw):
+    inputs = [agent.parse_input("Ввод: " + x) for x in lines]
+    return item(inputs=inputs, prep_inputs=[], input_errors=[], **kw)
+
+
+class InputParse(unittest.TestCase):
+    def test_parse_input_forms(self):
+        e = agent.parse_input("Ввод: " + SEARCH)
+        self.assertEqual((e["value"], e["field"], e["index"], e["expect"], e["mode"], e["operator"]),
+                         ("аспирин", "Поиск", 1, None, "ime", False))
+        e = agent.parse_input("Ввод: «x» → «F», способ: клавиши, ожидается «Y», поле №2")
+        self.assertEqual((e["index"], e["expect"], e["mode"]), (2, "Y", "keys"))
+        e = agent.parse_input("Ввод: от оператора «Код из SMS» → «Код»")
+        self.assertEqual((e["operator"], e["value"], e["prompt"]), (True, None, "Код из SMS"))
+        self.assertEqual(agent.parse_input("Ввод: «a» → «F», ожидается «»")["expect"], "")   # пустое ожидание - тоже утверждение
+        for bad in ("Ввод: аспирин в поиск", "Ввод: «» → «F»", "Ввод: «a» → «F», что-то", "Ввод: «a» → «F», поле №x"):
+            self.assertIsNone(agent.parse_input(bad), bad)
+
+    def test_parse_task_collects_inputs_keeps_body_and_flags_errors(self):
+        path = helpers.tmpdir() / "t.md"
+        path.write_text("""# Demo
+
+## Пункт 1: поиск
+Подготовка пункта: ui fill «слово» → «Поиск», поле №1; ui fill от оператора «c» → «Код»
+Введи слово.
+Ввод: «аспирин» → «Поиск», поле №1
+Ввод: аспирин в поиск
+""")
+        it = agent.parse_task(path)[2][0]
+        self.assertEqual([e["key"] for e in it["inputs"]], [SEARCH])
+        self.assertIn("Ввод: " + SEARCH, it["body"])    # модель строки видит
+        self.assertEqual([e["value"] for e in it["prep_inputs"]], ["слово"])
+        self.assertEqual(it["input_errors"], ["Ввод: аспирин в поиск", "ui fill от оператора «c» → «Код»"])
+
+    def test_fill_tool_only_with_entries_and_values_are_enum(self):
+        self.assertNotIn("fill", [t["name"] for t in agent.tools_for(item())])
+        tools = {t["name"]: t for t in agent.tools_for(input_item(SEARCH))}
+        self.assertEqual(tools["fill"]["parameters"]["properties"]["entry"]["enum"], [SEARCH])
+        self.assertNotIn("enum", next(t for t in agent.TOOLS if t["name"] == "fill")["parameters"]["properties"]["entry"])
+        self.assertIn("BACK не нажимай", tools["fill"]["description"])
+
+
+class InputFlow(Base):
+    def test_fill_step_records_actual_value_and_runs_ui_fill(self):
+        it = input_item(SEARCH)
+        v, _, model = self.episode(says(call("fill", entry=SEARCH)), says(verdict(evidence=["1.2"])), it=it)
+        step = next(s for s in self.steps() if s["tool"] == "fill")
+        self.assertEqual(step["args"], {"entry": SEARCH, "field": "Поиск", "value": "аспирин", "by": "модель"})
+        self.assertEqual((step["rc"], step["fill"]["status"], step["fill"]["actual"]), (0, "ok", "аспирин"))
+        self.assertIn("значение в поле: «аспирин»", model.texts()[-1])
+        line = next(c for c in self.dev.calls if "ui.py fill" in c)
+        for part in ("--field=Поиск", "--value=аспирин", "--mode=ime", "--index=1"):
+            self.assertIn(part, line)
+        self.assertNotIn("--expect", line)
+        self.assertEqual(self.dev.count("log.sh mark ui1_1"), 0)   # переходы читает verify только из шагов ui
+        self.assertEqual(v["check"], "ok")                          # fill - действие на экране, вердикт без «ни одного действия» не сомнителен
+
+    def test_entry_outside_the_item_is_refused_without_touching_device(self):
+        v, _, _ = self.episode(says(call("fill", entry="«секрет» → «Пароль»")), says(verdict("blocked", ["1.1"])), it=input_item(SEARCH))
+        step = self.steps()[1]
+        self.assertEqual((step["tool"], step["rc"]), ("fill", 2))
+        self.assertIn("разрешены только записи пункта", step["out"])
+        self.assertEqual(self.dev.count("ui.py fill"), 0)
+
+    def test_mismatch_makes_verdict_doubtful(self):
+        self.dev.fill_result = (1, "fill 'Поиск': НЕ совпало\nFILL " + json.dumps({"status": "mismatch", "actual": "x", "asserted": True}))
+        v, _, _ = self.episode(says(call("fill", entry=SEARCH)), says(verdict("pass", ["1.2"])), it=input_item(SEARCH))
+        self.assertTrue(v["check"].startswith("сомнительно"), v["check"])
+
+    def test_expect_and_keys_mode_are_passed_through(self):
+        it = input_item("«9991234567» → «Телефон», ожидается «+7 (999) 123-45-67», способ: клавиши")
+        self.episode(says(call("fill", entry=it["inputs"][0]["key"])), says(verdict()), it=it)
+        line = next(c for c in self.dev.calls if "ui.py fill" in c)
+        self.assertIn("--expect=+7 (999) 123-45-67", line)
+        self.assertIn("--mode=keys", line)
+        self.assertNotIn("--index", line)
+
+    def test_operator_value_is_asked_after_model_requests_it(self):
+        key = "от оператора «Код из SMS» → «Код»"
+        (self.tmp / "operator").mkdir()
+        (self.tmp / "operator" / "1_2.answer").write_text("123456\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.episode(says(call("fill", entry=key)), says(verdict()), it=input_item(key))
+        self.assertIn("ЖДУ ОПЕРАТОРА [1_2]: Код из SMS", out.getvalue())
+        line = next(c for c in self.dev.calls if "ui.py fill" in c)
+        self.assertIn("--value=123456", line)
+        self.assertIn("--operator", line)
+        step = next(s for s in self.steps() if s["tool"] == "fill")
+        self.assertEqual((step["args"]["source"], step["args"]["by"]), ("оператор", "модель"))
+        request = json.loads((self.tmp / "operator" / "1_2.request.json").read_text())
+        self.assertEqual((request["prompt"], request["field"]), ("Код из SMS", "Код"))
+        self.assertFalse((self.tmp / "operator" / "1_2.answer").exists())   # одноразовый ответ не остаётся
+
+    def test_operator_silence_ends_episode_without_retries(self):
+        key = "от оператора «Код из SMS» → «Код»"
+        with contextlib.redirect_stdout(io.StringIO()):
+            v, usage, _ = self.episode(says(call("fill", entry=key)), says(verdict()), it=input_item(key), operator_timeout=3)
+        self.assertEqual((v["result"], v["check"], v["no_retry"]), ("не выполнено агентом", "обвязка", True))
+        self.assertEqual(usage["turns"], 1)
+        self.assertEqual(self.dev.count("ui.py fill"), 0)
+        self.assertEqual([s["rc"] for s in self.steps() if s["tool"] == "fill"], [3])
+
+    def test_prep_fill_runs_before_model_by_harness(self):
+        run = self.runner()
+        ok, text, sids = run.item_prep(["ui fill «аспирин» → «Поиск», поле №1"])
+        self.assertTrue(ok, text)
+        step = self.steps()[0]
+        self.assertEqual((step["tool"], step["args"]["by"]), ("fill", "обвязка"))
+        self.dev.fill_result = (1, "fill: НЕ совпало\nFILL {}")
+        ok, text, _ = self.runner().item_prep(["ui fill «аспирин» → «Поиск»"])
+        self.assertFalse(ok)
+        ok, text, _ = self.runner().item_prep(["ui fill от оператора «c» → «Код»"])
+        self.assertEqual((ok, "не разобрано" in text), (False, True))
+
+
+class Preflight(Base):
+    def run_preflight(self, items, operator=False):
+        return agent.preflight(self.runner(), items, operator)
+
+    def test_non_ascii_without_adbkeyboard_is_blocked_before_episodes(self):
+        self.dev.ime = "com.google.latin/.Ime"
+        blocked = self.run_preflight([input_item(SEARCH, id="1"), input_item("«aspirin» → «Поиск»", id="2")])
+        self.assertEqual([it["id"] for it, _ in blocked], ["1"])
+        self.assertIn("ADBKeyBoard не выбрана", blocked[0][1])
+        self.assertIn("com.google.latin/.Ime", blocked[0][1])
+
+    def test_ime_is_asked_once_and_only_when_needed(self):
+        self.run_preflight([input_item("«aspirin» → «Поиск»"), item()])
+        self.assertEqual(self.dev.count("default_input_method"), 0)
+        self.assertEqual(self.run_preflight([input_item(SEARCH, id="1"), input_item(SEARCH, id="2")]), [])
+        self.assertEqual(self.dev.count("default_input_method"), 1)
+
+    def test_operator_needs_flag_keys_need_ascii_and_bad_lines_are_reported(self):
+        op = input_item("от оператора «Код» → «Код»", id="1")
+        self.assertIn("--operator", self.run_preflight([op])[0][1])
+        self.assertEqual(self.run_preflight([op], operator=True), [])
+        keys = input_item("«привет» → «Код», способ: клавиши", id="2")
+        self.assertIn("только ASCII", self.run_preflight([keys])[0][1])
+        bad = item(id="3", inputs=[], prep_inputs=[], input_errors=["Ввод: что-то"])
+        self.assertIn("не разобрана строка ввода", self.run_preflight([bad])[0][1])
+        self.assertEqual(self.run_preflight([item(id="4", skip="manual", inputs=[], prep_inputs=[], input_errors=["x"])]), [])
+
+
+class ThreadFailures(Base):
+    def test_snapshot_survives_failed_dump_thread_and_says_so(self):
+        run = self.runner()
+        real = self.dev
+
+        def sh(args, timeout=180):
+            if "ui.py dump --json" in " ".join(map(str, args)):
+                raise OSError("adb пропал")
+            return real(args, timeout)
+
+        run.sh = sh
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc, text = run.snapshot("final")
+        self.assertEqual(rc, 0)    # снимок есть; нет только дерева
+        self.assertIn("дерево UI снимка final1 не снято: adb пропал", out.getvalue())
+        self.assertEqual(list(self.tmp.glob(".*.ui.json")), [])
+
+
+class SpeedUps(Base):
+    def test_restore_skipped_until_something_changed_the_device(self):
+        run = self.runner()
+        run.restore()
+        self.assertEqual(self.dev.count("prep.py --restore"), 1)    # первый эпизод: состояние неизвестно
+        run.restore()
+        self.assertEqual(self.dev.count("prep.py --restore"), 1)    # ничего не менялось - пустой запуск не нужен
+        run.item_prep(["ui tap «Open»"])
+        run.restore()
+        self.assertEqual(self.dev.count("prep.py --restore"), 1)    # ui-шаги состояния не меняют
+        run.item_prep(["network off"])
+        run.restore()
+        self.assertEqual(self.dev.count("prep.py --restore"), 2)
+        run.restore(force=True)
+        self.assertEqual(self.dev.count("prep.py --restore"), 3)
+
+    def test_plugin_action_and_failed_restore_keep_restore_pending(self):
+        with mock.patch.dict(REG.actions, clear=True):
+            REG.action("probe", {"name": "probe"}, lambda r, a: (0, "ok"), acts=True)
+            run = self.runner()
+            run.restore()
+            run.call("probe", {})
+            run.restore()
+        self.assertEqual(self.dev.count("prep.py --restore"), 2)
+        self.dev.fail = {"--restore": (1, "boom")}
+        run = self.runner()
+        with contextlib.redirect_stdout(io.StringIO()):
+            run.restore()
+            run.restore()
+        self.assertEqual(self.dev.count("prep.py --restore"), 4)    # сбой возврата - повторить в следующий раз
+
+    def test_snapshot_pairs_picture_and_tree_without_leftovers(self):
+        run = self.runner()
+        rc, out = run.snapshot("final")
+        png = Path(re.search(r"(/\S+\.png)", out).group(1))
+        self.assertEqual(rc, 0)
+        self.assertIn('"label"', png.with_name(png.stem + ".ui.json").read_text())
+        self.assertEqual(self.dev.count("ui.py dump --json"), 1)
+        self.assertEqual(list(self.tmp.glob(".*.ui.json")), [])
+        self.dev.fail = {"screen.sh": (0, "no picture")}
+        self.assertEqual(self.runner().snapshot("final")[0], 1)
+        self.assertEqual(list(self.tmp.glob(".*.ui.json")), [])
 
 if __name__ == "__main__":
     unittest.main()

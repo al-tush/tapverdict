@@ -358,5 +358,39 @@ class Ocr(unittest.TestCase):
         self.assertEqual(got, [("partial", "на экране «A»: снимка экрана нет")])
 
 
+class FillClauseTest(unittest.TestCase):
+    @staticmethod
+    def fill_step(status, field="Поиск", value="аспирин", actual="аспирин", asserted=False, step="1.1"):
+        return {"step": step, "tool": "fill", "args": {"entry": "e", "field": field, "value": value, "by": "модель"}, "rc": 0, "out": "",
+                "fill": {"status": status, "actual": actual, "expect": value, "asserted": asserted}}
+
+    def check(self, steps, clause):
+        return verify.check_clauses(steps, [clause])
+
+    def test_ok_partial_and_selection_by_field_and_value(self):
+        self.assertEqual(self.check([self.fill_step("ok")], "введено «аспирин» в «поиск»")[0][0], "ok")
+        self.assertEqual(self.check([self.fill_step("ok")], "введено в «Поиск»")[0][0], "ok")
+        self.assertEqual(self.check([], "введено «аспирин» в «Поиск»")[0][0], "partial")
+        self.assertEqual(self.check([self.fill_step("ok", value="ибупрофен")], "введено «аспирин» в «Поиск»")[0][0], "partial")
+        self.assertEqual(self.check([self.fill_step("ok", field="Адрес")], "введено «аспирин» в «Поиск»")[0][0], "partial")
+
+    def test_mismatch_is_wrong_only_when_expectation_was_declared(self):
+        got = self.check([self.fill_step("mismatch", actual="x", asserted=True)], "введено «аспирин» в «Поиск»")[0]
+        self.assertEqual(got[0], "wrong")
+        self.assertIn("ждали", got[1])
+        self.assertEqual(self.check([self.fill_step("mismatch", actual="x")], "введено «аспирин» в «Поиск»")[0][0], "weak")
+
+    def test_not_entered_is_weak_and_last_step_decides(self):
+        for st in ("empty", "no_field", "forbidden", "no_ime", None):
+            self.assertEqual(self.check([self.fill_step(st)], "введено «аспирин» в «Поиск»")[0][0], "weak", st)
+        steps = [self.fill_step("empty", step="1.1"), self.fill_step("ok", step="1.2")]
+        self.assertEqual(self.check(steps, "введено «аспирин» в «Поиск»")[0][0], "ok")
+
+    def test_item_result_follows_clause(self):
+        bad = [self.fill_step("mismatch", actual="x", asserted=True)]
+        self.assertEqual(verify.verify_attempt(bad, item("введено «аспирин» в «Поиск»"), "pass", {})[0], "fail по правилам")
+        good = [self.fill_step("ok")]
+        self.assertEqual(verify.verify_attempt(good, item("введено «аспирин» в «Поиск»"), "pass", {})[0], "подтверждено")
+
 if __name__ == "__main__":
     unittest.main()

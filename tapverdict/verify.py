@@ -17,6 +17,10 @@
     возврат на экран T (не «/»): T должен открываться в эпизоде (push T) до возврата, иначе «частично»;
     pop самого T - не возврат на него, «частично»
     человек: <что проверить>       правилами не проверяется - пункт не выше «частично»
+    введено «<значение>» в «<поле>»  шаг fill с таким значением в такое поле (подстрока имени, без учёта регистра) и фактическое
+    введено в «<поле>»             значение поля совпало: расхождение при заданном «ожидается» - fail по правилам, без заданного
+                                   (маска, обрезка не объявлены) или поле пустое / не найдено - «сомнительно»; шага нет - «частично»;
+                                   вторая форма - для значения от оператора (какое именно, правила не знают)
     экран и лог после вердикта модели (снимает обвязка, шаги final, bottom, final_log):
     якорь «T»                      экран тот, что нужен; нет T - остальные условия экрана не выше «частично»
     на экране «T» / внизу «T»      T есть в дереве UI или OCR снимка (внизу - после прокрутки до конца)
@@ -75,6 +79,26 @@ BACK_RE = re.compile(r"возврат (BACK|Назад) → (\S+)$")
 
 
 LOOK_RE = re.compile(r"look «([^»]+)» = (yes|no)$")
+FILL_RE = re.compile(r"введено(?: «([^»]+)»)? в «([^»]+)»$")
+
+
+def check_fill(ep, m):
+    """(статус, текст) по условию «введено …»: последний шаг fill в это поле (с этим значением, если оно названо)."""
+    val, field = m.group(1), m.group(2)
+    what = f"«{val}» в «{field}»" if val else f"в «{field}»"
+    hit = [s for s in ep if s["tool"] == "fill" and _norm(field) in _norm(str(s["args"].get("field", "")))
+           and (val is None or _norm(str(s["args"].get("value", ""))) == _norm(val))]
+    if not hit:
+        return "partial", f"введено {what}: шага fill нет"
+    s = hit[-1]
+    f = s.get("fill") or {}
+    st, shown = f.get("status"), f"{s['step']}, в поле {f.get('actual')!r}"
+    if st == "ok":
+        return "ok", f"введено {what}: совпало ({shown})"
+    if st == "mismatch":
+        # ожидание задано явно (маска, обрезка объявлены автором) - расхождение утверждение теста; иначе - сбой ввода
+        return ("wrong" if f.get("asserted") else "weak"), f"введено {what}: в поле не то, ждали {f.get('expect')!r} ({shown})"
+    return "weak", f"введено {what}: значение не введено ({st or 'нет данных'}, {shown})"
 
 
 # вопросы look с детерминированным ответом: ответ глаз - данные рядом, решает признак шага
@@ -343,6 +367,8 @@ def check_clauses(ep, clauses, run=None, cache=None):
                 else:
                     status = "ok" if all(a == want_ans for a in answers) else "weak"
                 res.append((status, f"look «{m.group(1)}»: {', '.join(shown)} (ждали {want_ans})"))
+        elif FILL_RE.match(c):
+            res.append(check_fill(ep, FILL_RE.match(c)))
         elif _clause(c):
             fn, cm = _clause(c)
             res.append(fn(ep, cm, run, {} if cache is None else cache))

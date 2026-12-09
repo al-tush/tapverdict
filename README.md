@@ -84,6 +84,28 @@ Screen and log clauses of `Сверка:` (`якорь`, `на экране`, `�
 `нет в логе`, optionally `после «marker»`) are checked on a state captured after the model's verdict; see the header of `tapverdict/verify.py`.
 `check agent --build --target <file>` builds with another entry point.
 
+## Text input
+
+The model types nothing itself: the task item lists input entries and the `fill` tool picks one of them.
+
+```
+Ввод: «aspirin» → «Search», поле №1
+Ввод: «9991234567» → «Phone», ожидается «+7 (999) 123-45-67»
+Ввод: «1234» → «Code», способ: клавиши
+Ввод: от оператора «SMS code» → «Code»
+```
+
+Value and field come from the entry (`fill` takes only the entry text, like `look` takes only the item's questions). The
+field is one `EditText` found by text, description or hint (zero or several matches are refused); an unlabeled Flutter
+field needs `поле №N` (N-th `EditText`, top to bottom). The harness taps, clears (an empty field is not cleared), types,
+dumps the tree and returns the actual field value; an empty field is retyped once. `ожидается` declares the displayed value
+(mask, `maxLength`): a mismatch with a declared expectation fails by rules, otherwise it is "doubtful". Cyrillic needs the
+ADBKeyBoard IME, ASCII falls back to `input text`; passwords and payment fields are never typed from task text.
+`от оператора` asks a human for a one-time code (e.g. SMS): the harness prints `ЖДУ ОПЕРАТОРА`, writes
+`runs/<time>/operator/<step>.request.json` and waits for `<step>.answer`; it needs both the entry and `agent --operator`.
+Items that cannot start (non-ASCII value without ADBKeyBoard, unparsed entry, operator without the flag) are marked
+"not run by the agent" before any episode. Verify clause: `введено «aspirin» в «Search»`. Details: `README.ru.md`.
+
 ## What the app must log
 
 Patterns can be overridden in the config.

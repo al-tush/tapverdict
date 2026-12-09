@@ -29,6 +29,15 @@ The core does not import the adapter directly: it reads `config.py` and calls `p
    package link to per-episode videos (`tapverdict/video.py`).
 7. `emu/session.sh down` stops processes, releases the lock and reports files changed in the app repository.
 
+## Text input
+
+The model can only type the item's entries (`Ввод: «value» → «field»`) through the `fill` tool, so value and field are never
+invented. `tapverdict/ui.py fill` finds the `EditText`, taps, clears, types in one `adb shell` call and reads the value from
+the dump, so input is verified, not blind. The result is a `fill` step (`by`: model or harness) read by the
+`введено «…» в «…»` clause. A value "from the operator" (SMS code) is requested through a file in `runs/<time>/operator/` and
+typed only with `--operator`. A preflight before the episodes drops items that cannot start, without cold-start retries.
+Entry format and rules: `README.ru.md`, "Ввод текста".
+
 ## Verdicts
 
 The model's own verdict is only one input. An item is `принято` (accepted) when some attempt is confirmed by the

@@ -304,6 +304,131 @@ class InputTest(Base):
         self.assertFalse(self.log.exists())
 
 
+class FillTest(Base):
+    """ui.py fill: поле EditText, очистка, ввод одним вызовом adb shell, чтение значения из дампа."""
+    IME = "shell settings get secure default_input_method"
+
+    def setUp(self):
+        super().setUp()
+        self.shell[self.IME] = "com.android.adbkeyboard/.AdbIME\n"
+
+    @staticmethod
+    def field(text="", **kw):
+        return node(text, "[100,200][900,300]", cls="android.widget.EditText", **kw)
+
+    def fill(self, *argv):
+        code, out = self.run_ui("fill", *argv)
+        last = [x for x in out.splitlines() if x.startswith("FILL ")]
+        return code, (json.loads(last[-1][5:]) if last else None), out
+
+    def device_shell(self):
+        return [c[1] for c in self.calls if c[0] == "shell" and len(c) == 2]
+
+    def test_cyrillic_into_empty_field_one_call_no_clear(self):
+        self.dumps = [dump(self.field("", hint="Поиск")), dump(self.field("аспирин", hint="Поиск"))]
+        code, r, _ = self.fill("--field=Поиск", "--value=аспирин")
+        self.assertEqual((code, r["status"], r["actual"], r["how"], r["tries"]), (0, "ok", "аспирин", "adbkeyboard", 1))
+        b64 = base64.b64encode("аспирин".encode()).decode()
+        self.assertEqual(self.device_shell(), [f"input tap 500 250; sleep 0.3; am broadcast -a ADB_INPUT_B64 --es msg {b64}"])
+        self.assertEqual(self.dump_count, 2)   # найти поле и прочитать значение: больше дампов не нужно
+
+    def test_filled_field_is_cleared_first(self):
+        self.dumps = [dump(self.field("старое")), dump(self.field("новое"))]
+        code, r, _ = self.fill("--field=x", "--index=1", "--value=новое")
+        self.assertEqual((code, r["status"]), (0, "ok"))
+        cmd = self.device_shell()[0]
+        self.assertLess(cmd.index("ADB_CLEAR_TEXT"), cmd.index("ADB_INPUT_B64"))
+
+    def test_without_adbkeyboard_ascii_clears_by_delete_keys(self):
+        self.shell[self.IME] = "com.google.latin/.Ime\n"
+        self.dumps = [dump(self.field("old")), dump(self.field("two words"))]
+        code, r, _ = self.fill("--field=x", "--index=1", "--value=two words")
+        self.assertEqual((code, r["how"]), (0, "input text"))
+        cmd = self.device_shell()[0]
+        self.assertIn("input keyevent KEYCODE_MOVE_END; input keyevent KEYCODE_DEL KEYCODE_DEL KEYCODE_DEL; input text two%swords", cmd)
+
+    def test_cyrillic_without_adbkeyboard_refused_before_any_tap(self):
+        self.shell[self.IME] = "com.google.latin/.Ime\n"
+        self.dumps = [dump(self.field("", hint="Поиск"))]
+        code, r, _ = self.fill("--field=Поиск", "--value=аспирин")
+        self.assertEqual((code, r["status"]), (2, "no_ime"))
+        self.assertEqual(self.device_shell(), [])
+
+    def test_secret_fields_refused_unless_value_from_operator(self):
+        for kw in ({"password": "true"}, {"hint": "Пароль"}, {"hint": "Номер карты"}, {"content_desc": "CVV"}):
+            self.dumps = [dump(self.field("", **kw)), dump(self.field("123456", **kw))]
+            self.calls.clear()
+            code, r, _ = self.fill("--field=x", "--index=1", "--value=1")
+            self.assertEqual((code, r["status"]), (2, "forbidden"), kw)
+            self.assertEqual(self.device_shell(), [], kw)
+        self.dumps = [dump(self.field("", password="true")), dump(self.field("123456", password="true"))]
+        code, r, _ = self.fill("--field=x", "--index=1", "--value=123456", "--operator")
+        self.assertEqual((code, r["status"]), (0, "ok"))
+
+    def test_unlabeled_field_needs_explicit_index(self):
+        self.dumps = [dump(self.field("")), dump(self.field("слово"))]
+        code, r, out = self.fill("--field=Поиск", "--value=слово")
+        self.assertEqual((code, r["status"]), (2, "no_field"))
+        self.assertIn("поле без подписи", r["msg"])
+        self.assertEqual(self.device_shell(), [])
+        self.assertEqual(self.fill("--field=Поиск", "--index=2", "--value=слово")[1]["status"], "no_field")
+        self.assertEqual(self.fill("--field=Поиск", "--index=1", "--value=слово")[1]["status"], "ok")
+
+    def test_ambiguous_name_and_non_field_with_same_name_are_not_filled(self):
+        self.dumps = [dump(self.field("", hint="Адрес"), node("", "[100,400][900,500]", cls="android.widget.EditText", hint="Адрес"))]
+        r = self.fill("--field=Адрес", "--value=x")[1]
+        self.assertEqual(r["status"], "no_field")
+        self.assertIn("неоднозначно", r["msg"])
+        self.dumps = [dump(node("Поиск", cls="android.widget.Button", clickable="true"))]
+        self.assertEqual(self.fill("--field=Поиск", "--value=x")[1]["status"], "no_field")
+        self.assertEqual(self.device_shell(), [])
+
+    def test_hint_shown_as_text_is_not_a_value(self):
+        self.dumps = [dump(self.field("Поиск", hint="Поиск"))]
+        code, r, _ = self.fill("--field=Поиск", "--value=x")
+        self.assertEqual((code, r["status"], r["actual"]), (1, "empty", ""))   # hint вместо значения: ввод не дошёл
+        self.assertNotIn("ADB_CLEAR_TEXT", self.device_shell()[0])             # очищать нечего
+
+    def test_declared_expectation_mask_and_mismatch(self):
+        self.dumps = [dump(self.field("", hint="Телефон")), dump(self.field("+7 (999) 123-45-67", hint="Телефон"))]
+        code, r, _ = self.fill("--field=Телефон", "--value=9991234567", "--expect=+7 (999) 123-45-67")
+        self.assertEqual((code, r["status"], r["asserted"]), (0, "ok", True))
+        self.dumps = [dump(self.field("", hint="Телефон")), dump(self.field("+7 (999) 123", hint="Телефон"))]
+        self.calls.clear()
+        code, r, _ = self.fill("--field=Телефон", "--value=9991234567", "--expect=+7 (999) 123-45-67")
+        self.assertEqual((code, r["status"], r["tries"]), (1, "mismatch", 1))   # непустое другое значение - повтор не поможет
+        self.assertEqual(len(self.device_shell()), 1)
+
+    def test_empty_result_is_retyped_once(self):
+        self.dumps = [dump(self.field("", hint="Поиск")), dump(self.field("", hint="Поиск")), dump(self.field("", hint="Поиск")),
+                      dump(self.field("слово", hint="Поиск"))]
+        code, r, _ = self.fill("--field=Поиск", "--value=слово")
+        self.assertEqual((code, r["status"], r["tries"]), (0, "ok", 2))
+        first, second = self.device_shell()
+        self.assertNotIn("ADB_CLEAR_TEXT", first)
+        self.assertIn("ADB_CLEAR_TEXT", second)   # повтор очищает: первый ввод мог дойти с опозданием
+
+    def test_keys_mode_types_each_character_in_one_call(self):
+        self.dumps = [dump(self.field("", hint="Код")), dump(self.field("1234", hint="Код"))]
+        code, r, _ = self.fill("--field=Код", "--value=1234", "--mode=keys")
+        self.assertEqual((code, r["how"]), (0, "keys"))
+        self.assertEqual(self.device_shell()[0].count("input text "), 4)
+        self.assertIn("input text 1; sleep 0.15; input text 2; sleep 0.15", self.device_shell()[0])
+        code, r, _ = self.fill("--field=Код", "--value=привет", "--mode=keys")
+        self.assertEqual((code, r["status"]), (2, "bad_value"))
+
+    def test_value_starting_with_dash_and_journal(self):
+        self.dumps = [dump(self.field("", hint="Кол-во")), dump(self.field("-5", hint="Кол-во"))]
+        code, r, _ = self.fill("--field=Кол-во", "--value=-5")
+        self.assertEqual((code, r["actual"]), (0, "-5"))
+        j = self.journal()[-1]
+        self.assertEqual((j["cmd"], j["field"], j["value"], j["actual"], j["status"], j["operator"]),
+                         ("fill", "Кол-во", "-5", "-5", "ok", False))
+
+    def test_missing_arguments(self):
+        code, _ = self.run_ui("fill", "--field=x")
+        self.assertIn("--field и --value", code)
+
 class RealAdbPathTest(unittest.TestCase):
     """Настоящий вызов процесса: adb берётся из $HOME/Library/Android/sdk - здесь это заглушка."""
 
