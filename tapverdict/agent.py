@@ -82,8 +82,8 @@ SYSTEM = """Ты проверяешь мобильное приложение н
 TOOLS = [
     {"name": "screen", "description": "Текущее состояние экрана: верхнее окно, новые события приложения (переходы, запросы, ошибки). dump=true - элементы UI с текстом; ocr=true - текст экрана по снимку (дамп Flutter часто без текста).",
      "parameters": {"type": "object", "properties": {"dump": {"type": "boolean"}, "ocr": {"type": "boolean"}}}},
-    {"name": "ui", "description": "Действие на экране по тексту элемента. action: tap (arg - текст элемента), wait (arg - текст, ждать появления), find (arg - текст), key (arg - BACK|ENTER|HOME), dump (без arg), swipe (arg - up|down).",
-     "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["tap", "wait", "find", "key", "dump", "swipe"]}, "arg": {"type": "string"}}, "required": ["action"]}},
+    {"name": "ui", "description": "Действие на экране по тексту элемента. action: tap (arg - текст элемента), wait (arg - текст, ждать появления), find (arg - текст), key (arg - BACK|ENTER|HOME), dump (без arg), swipe (arg - up|down). exact=true - подпись элемента должна совпасть целиком (иначе поиск по вхождению: «Очистить» найдёт и заголовок «Очистить корзину?»).",
+     "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["tap", "wait", "find", "key", "dump", "swipe"]}, "arg": {"type": "string"}, "exact": {"type": "boolean"}}, "required": ["action"]}},
     {"name": "log", "description": "Лог приложения с начала пункта: what=since - последние 25 событий (переходы, запросы), с arg - последние 25 строк лога, содержащих arg (обычный текст, не регулярка; несколько - через «, »; ищи короткую часть строки, например {example}); errors - ошибки и не-2xx; count - сколько раз встретились шаблоны (arg - через запятую).",
      "parameters": {"type": "object", "properties": {"what": {"type": "string", "enum": ["since", "errors", "count"]}, "arg": {"type": "string"}}, "required": ["what"]}},
     {"name": "look", "description": "Снять экран и задать модели-глазу вопрос да/нет из текста пункта. Ответ yes|no и путь снимка.",
@@ -205,6 +205,8 @@ class Runner:
         elif name == "ui":
             act = args.get("action", "dump")
             rest = [args["arg"]] if args.get("arg") else []
+            if args.get("exact") and act in ("tap", "wait", "find"):
+                rest.append("--exact")
             mark = f"ui{self.ep}_{self.n + 1}"
             if act in ("tap", "key"):
                 self.lib("log.sh", "mark", mark)

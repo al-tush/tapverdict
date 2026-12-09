@@ -357,6 +357,14 @@ class Ocr(unittest.TestCase):
             got = verify.check_clauses([{**self.step, "step": "1.1"}], ["на экране «A»"], self.run_dir)
         self.assertEqual(got, [("partial", "на экране «A»: снимка экрана нет")])
 
+    def test_slash_in_condition_text_matches_slash_in_node_label(self):
+        (self.run_dir / "s.ui.json").write_text(
+            json.dumps({"nodes": [{"label": "2 / Корзина", "y0": 10}]}, ensure_ascii=False))
+        step = {**self.step, "step": "1.1"}
+        with mock.patch.object(verify, "OCR_BIN", self.run_dir / "none"):
+            got = verify.check_clauses([step], ["на экране «2 / Корзина»"], self.run_dir)
+        self.assertEqual(got[0][0], "ok", got)
+
 
 if __name__ == "__main__":
     unittest.main()

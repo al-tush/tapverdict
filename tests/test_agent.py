@@ -302,6 +302,12 @@ class StepsAndCalls(Base):
         self.assertTrue((self.tmp / rec["nav_dump"]).is_file())
         self.assertNotIn("ItemScreen", text)
 
+    def test_ui_exact_is_passed_to_ui_py(self):
+        self.runner().call("ui", {"action": "tap", "arg": "Open", "exact": True})
+        self.assertIn("session.sh run ui.py tap Open --exact", self.dev.calls)
+        self.runner().call("ui", {"action": "tap", "arg": "Open"})
+        self.assertIn("session.sh run ui.py tap Open", self.dev.calls)
+
     def test_nav_dump_retries_once_then_gives_up(self):
         self.dev.fail = {"ui.py dump --json": (1, "fail")}
         self.assertIsNone(self.runner().nav_dump("1.1"))

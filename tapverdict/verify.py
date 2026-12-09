@@ -102,7 +102,8 @@ def load_dump(run, step, kind=""):
 
 
 def _norm(s):
-    return " ".join(s.replace("\xa0", " ").split()).casefold()
+    # " / " в подписях узлов дерева (склейка Semantics) и в тексте условия сводится к пробелу
+    return " ".join(s.replace("\xa0", " ").replace(" / ", " ").split()).casefold()
 
 
 def shot_ocr(run, step, kind=""):
