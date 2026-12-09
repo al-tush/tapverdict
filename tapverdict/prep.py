@@ -18,6 +18,7 @@
   prep.py --restore                 вернуть сеть, шрифт и то, что меняли шаги адаптера
 Вывод - строка на действие, последняя «prep ok» или «prep FAIL: …» (rc 1).
 """
+import json
 import os
 import re
 import subprocess
@@ -26,7 +27,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tapverdict import config, plugins, ui  # noqa: E402
+from tapverdict import budget, config, plugins, ui  # noqa: E402
 from tapverdict.plugins import REG  # noqa: E402
 
 PERMS = {
@@ -36,6 +37,11 @@ PERMS = {
 }
 class Fail(Exception):
     pass
+
+
+class Anomaly(Fail):
+    """Среда или обвязка, а не приложение: ожидание не завершилось за предел. Печатается «prep FAIL: anomaly: …», обвязка
+    агента помечает такой пункт «аномалия среды» (вердикта по приложению нет)."""
 
 
 FONT_RE = re.compile(r"\d(\.\d+)?$")
@@ -117,6 +123,49 @@ def wait_any(texts, timeout=30, exact=False):
                 return t
         time.sleep(0.7)
     return None
+
+
+def directives():
+    """Директивы текущего пункта (agent.py кладёт их в TAPVERDICT_DIRECTIVES): бюджеты, Abort, Capture."""
+    try:
+        return json.loads(os.environ.get("TAPVERDICT_DIRECTIVES") or "{}")
+    except ValueError:
+        return {}
+
+
+def _evidence_parts(since):
+    return {"shot": lambda: ui.adb("exec-out", "screencap", "-p", binary=True),
+            "dump": lambda: json.dumps({"nodes": ui.nodes()}, ensure_ascii=False),
+            "log": lambda: ui.adb("logcat", "-d", "-v", "threadtime", "-T", since, "-s", "flutter", check=False)}
+
+
+def wait_until(cond, what, abort, key="settle"):
+    """Ждать состояния cond() (истинное значение возвращается) с бюджетом `key` из директив пункта и пределом abort (секунд; «Abort:»
+    задания заменяет значение адаптера). Бюджет превышен - набор доказательств (снимок, дамп, лог с начала ожидания) и строка
+    «BUDGET {json}» для verify.py; ожидание продолжается. Предел вышел - Anomaly (не дефект приложения). Ключ бюджета: settle или
+    «request <METHOD> <путь>»."""
+    d = directives()
+    b = (d.get("budgets") or {}).get(key)
+    limit = d.get("abort", abort)
+    since = sh("date", "+%m-%d %H:%M:%S.000")
+    evidence = {}
+
+    def over(elapsed):
+        if not b or "capture" not in b["actions"] or not os.environ.get("TAPVERDICT_EVIDENCE"):
+            return
+        name = f"{os.environ.get('EMU_STEP') or 'prep'}_{re.sub(r'[^A-Za-z0-9]+', '_', key)}"
+        path = budget.Evidence(os.environ["TAPVERDICT_EVIDENCE"]).capture(
+            name, _evidence_parts(since), d.get("capture") or budget.PARTS,
+            {"budget": key, "limit": b["limit"], "at": round(elapsed, 2), "what": what, "device_since": since})
+        evidence["path"] = os.path.join("evidence", path.name) if path else "лимит наборов исчерпан"
+
+    w = budget.wait_until(cond, what, limit, b["limit"] if b else None, over, clock=time.monotonic, sleep=time.sleep)
+    if w.exceeded or not w.ok:
+        say("BUDGET " + json.dumps(w.record(budget=key, limit=b["limit"] if b else None, flow=b["flow"] if b else None,
+                                            evidence=evidence.get("path")), ensure_ascii=False))
+    if not w.ok:
+        raise Anomaly(f"anomaly: {what}: за {w.elapsed:.1f} с (предел {limit:g} с) состояние не наступило")
+    return w
 
 
 def tap(text, exact=False, nth=0):

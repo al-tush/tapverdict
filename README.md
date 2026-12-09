@@ -106,6 +106,27 @@ ADBKeyBoard IME, ASCII falls back to `input text`; passwords and payment fields 
 Items that cannot start (non-ASCII value without ADBKeyBoard, unparsed entry, operator without the flag) are marked
 "not run by the agent" before any episode. Verify clause: `введено «aspirin» в «Search»`. Details: `README.ru.md`.
 
+## Budgets, evidence and retries
+
+Time norms and retries are `Key: value` lines in `## Общее` (all items) or in an item (replaces the common line of the same
+key); the model never sees them. Without them nothing changes.
+
+```
+Budget: request PUT /api/v2/cart <= 3s on exceed: capture, fail
+Abort: 40s
+Retries: 2
+```
+
+- `Budget: <metric> <= <time> [on exceed: capture|warn|fail|flow <name>, ...]`; metrics: `request <METHOD|*> <path>` (log
+  request-to-response/error time), `settle` (a harness wait), `feedback` (tap to visible change; needs a video measurer, not
+  implemented yet - reported as "not measured", never as pass). Default action list: `fail, capture`.
+- `Abort` is the harness wait limit, not a norm: a wait that never reaches its state is an environment anomaly (`anomaly`),
+  not an app defect. `Retries: N` replaces `--retries`; an item accepted only on a retry is reported as flaky.
+  `## Flow <name>` sections hold `Capture:` and `Expect:` conditions that are checked only if the branch was taken.
+- `prep.wait_until(cond, what, abort, key)` waits in adapter steps; when the budget is exceeded it immediately writes
+  `runs/<time>/evidence/<step>_<key>/` (`shot.png`, `dump.json`, `log.txt`, `meta.json`; at most 5 sets per run).
+- `Setup:` / `Check:` / `Input:` are synonyms of the Russian keys. Details: `README.ru.md`.
+
 ## What the app must log
 
 Patterns can be overridden in the config.

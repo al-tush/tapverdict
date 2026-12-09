@@ -2,6 +2,7 @@
 """prep.py на заглушке adb: ui.adb, ui.nodes и время подменены в процессе."""
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -17,6 +18,7 @@ PLUGINS = """
 def register(api):
     api.prep("seed", lambda a: a if len(a) == 1 else None, lambda h, a: h.say("seed " + a[0]))
     api.prep("batch", lambda a: a, lambda h, b: h.say("batch %r" % b), stage="after_overlays")
+    api.prep("stuck", lambda a: a, lambda h, a: h.wait_until(lambda: False, "stuck state", abort=3))
 """
 # настоящие SDK, замки и переопределения конфига из окружения тесту не нужны
 os.environ.update(HOME=str(helpers.tmpdir()), EMU_LOCK_DIR=str(helpers.tmpdir()))
@@ -44,6 +46,8 @@ class Clock:
     def time(self):
         self.now += 0.01
         return self.now
+
+    monotonic = time
 
     def sleep(self, s):
         self.now += s
@@ -296,6 +300,85 @@ class ScreenHelpers(Base):
         self.dev.ime = "com.android.adbkeyboard/.AdbIME"
         prep.type_text("чай")
         self.assertIn("am broadcast -a ADB_INPUT_B64 --es msg 0YfQsNC5", self.dev.cmds)
+
+
+class WaitUntil(Base):
+    """prep.wait_until: бюджет и предел из директив пункта, набор доказательств, строка BUDGET, Anomaly."""
+    DIRS = {"budgets": {"settle": {"key": "settle", "metric": "settle", "limit": 3.0, "actions": ["fail", "capture"],
+                                   "flow": "slow"}}}
+
+    def setUp(self):
+        super().setUp()
+        self.ev = helpers.tmpdir() / "evidence"
+        self.env({"TAPVERDICT_EVIDENCE": str(self.ev), "EMU_STEP": "1.2", "TAPVERDICT_DIRECTIVES": json.dumps(self.DIRS)})
+
+    def env(self, values):
+        p = mock.patch.dict(os.environ, values)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def wait(self, cond, abort=30, **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                w = prep.wait_until(cond, "state", abort, **kw)
+            except prep.Anomaly as e:
+                return e, out.getvalue().splitlines()
+        return w, out.getvalue().splitlines()
+
+    def event(self, lines):
+        return json.loads(next(x for x in lines if x.startswith("BUDGET "))[7:])
+
+    def test_within_budget_is_silent_and_takes_nothing(self):
+        w, out = self.wait(lambda: True)
+        self.assertEqual((w.ok, w.exceeded, out), (True, False, []))
+        self.assertFalse(self.ev.exists())
+
+    def test_exceeded_budget_takes_evidence_and_reports_event(self):
+        w, out = self.wait(lambda: prep.time.now >= 5)
+        self.assertEqual((w.ok, w.exceeded), (True, True))
+        ev = self.event(out)
+        self.assertEqual((ev["budget"], ev["limit"], ev["exceeded"], ev["flow"], ev["evidence"]),
+                         ("settle", 3.0, True, "slow", "evidence/1.2_settle"))
+        d = self.ev / "1.2_settle"
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["dump.json", "log.txt", "meta.json", "shot.png"])
+        self.assertIn('"nodes"', (d / "dump.json").read_text())
+        self.assertTrue(any(c.startswith("exec-out screencap -p") or "screencap" in c for c in self.dev.cmds))
+        self.assertTrue(any(c.startswith("logcat -d -v threadtime -T") for c in self.dev.cmds))
+
+    def test_abort_raises_anomaly_and_reports_event(self):
+        e, out = self.wait(lambda: False, abort=10)
+        self.assertIsInstance(e, prep.Anomaly)
+        self.assertTrue(str(e).startswith("anomaly: state"), str(e))
+        ev = self.event(out)
+        self.assertEqual((ev["ok"], ev["outcome"]), (False, "anomaly"))
+
+    def test_task_abort_replaces_adapter_value(self):
+        self.env({"TAPVERDICT_DIRECTIVES": json.dumps({**self.DIRS, "abort": 4.0})})
+        e, _ = self.wait(lambda: False, abort=100)
+        self.assertIn("предел 4 с", str(e))
+
+    def test_without_capture_action_or_evidence_dir_nothing_is_taken(self):
+        dirs = {"budgets": {"settle": {**self.DIRS["budgets"]["settle"], "actions": ["fail"]}}}
+        self.env({"TAPVERDICT_DIRECTIVES": json.dumps(dirs)})
+        w, out = self.wait(lambda: prep.time.now >= 5)
+        self.assertTrue(w.exceeded)
+        self.assertFalse(self.ev.exists())
+        self.assertIsNone(self.event(out)["evidence"])
+
+    def test_named_budget_key(self):
+        key = "request PUT /api/v2/cart"
+        dirs = {"budgets": {key: {"key": key, "metric": "request", "limit": 1.0, "actions": ["capture"], "flow": None}}}
+        self.env({"TAPVERDICT_DIRECTIVES": json.dumps(dirs)})
+        w, out = self.wait(lambda: prep.time.now >= 2, key=key)
+        self.assertEqual(self.event(out)["budget"], key)
+        self.assertTrue((self.ev / "1.2_request_PUT_api_v2_cart").is_dir())
+
+    def test_plugin_wait_that_never_ends_fails_item_as_anomaly(self):
+        code, out = self.main("--item", "stuck")
+        self.assertEqual(code, 1)
+        self.assertTrue(any(x.startswith("prep FAIL: anomaly: stuck state") for x in out), out)
+        self.assertTrue(any(x.startswith("BUDGET ") for x in out))
 
 
 if __name__ == "__main__":

@@ -45,7 +45,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tapverdict import config, plugins  # noqa: E402
+from tapverdict import budget, config, plugins  # noqa: E402
 from tapverdict.plugins import REG  # noqa: E402
 
 CORE = Path(__file__).resolve().parents[1]
@@ -58,16 +58,78 @@ def load_jsonl(p):
 
 
 def parse_task(path):
-    text = Path(path).read_text()
-    items = {}
-    for block in re.split(r"^## ", text, flags=re.M)[1:]:
-        head, _, body = block.partition("\n")
+    text = budget.canonical(Path(path).read_text())
+    flows, items, common = budget.parse_flows(text), {}, {"budgets": {}, "errors": []}
+    blocks = [b.partition("\n") for b in re.split(r"^## ", text, flags=re.M)[1:]]
+    for head, _, body in blocks:
+        if head.startswith("Общее"):
+            common = budget.split_text(body)[1]
+    for head, _, body in blocks:
         m = re.match(r"Пункт (\w+):\s*(.+)", head)
         if m:
+            body, own = budget.split_text(body)
             sv = re.search(r"^Сверка:\s*(.+)$", body, re.M)
             clauses = [c.strip() for c in sv.group(1).split(";") if c.strip()] if sv else []
-            items[m.group(1)] = {"name": m.group(2).strip(), "body": body, "clauses": clauses}
+            items[m.group(1)] = {"name": m.group(2).strip(), "body": body, "clauses": clauses,
+                                 "directives": budget.merge(common, own), "flows": flows}
     return items
+
+
+def episode_log(ep, run):
+    """Текст лога эпизода (его снимает обвязка шагом final_log) или None."""
+    for s in ep:
+        if s["tool"] == "final_log" and s.get("log") and run is not None and (Path(run) / s["log"]).is_file():
+            return (Path(run) / s["log"]).read_text(errors="replace")
+    return None
+
+
+def budget_events(ep):
+    """События ожиданий, которые печатает prep.py строкой «BUDGET {json}» (бюджет превышен или предел вышел)."""
+    out = []
+    for s in ep:
+        for ln in (s.get("out") or "").splitlines() if s["tool"] == "prep" else []:
+            if ln.startswith("BUDGET "):
+                try:
+                    out.append(json.loads(ln[7:]))
+                except ValueError:
+                    pass
+    return out
+
+
+def budget_checks(ep, it, run):
+    """([(статус или None, заметка)], {сработавшие ветви Flow}) по бюджетам пункта.
+    Превышение с действием fail - wrong (fail по правилам); бюджет с fail, который нечем измерить, - partial (не pass); остальное -
+    заметка без статуса: соблюдённый бюджет пункт не подтверждает, он только может его завалить."""
+    budgets = (it.get("directives") or {}).get("budgets") or {}
+    out, taken = [], set()
+    log = episode_log(ep, run) if budgets else None
+    events = budget_events(ep) if budgets else []
+    for key, b in budgets.items():
+        fail, label = "fail" in b["actions"], f"бюджет {key} <= {b['limit']:g} с"
+        over, seen = [], False
+        if b["metric"] == "request" and log is not None:
+            r = budget.evaluate_requests(log, {key: b})
+            seen = True          # лог просмотрен: запросов может и не быть - это не «нечем измерить»
+            over = [f"{e['method']} {e['path']} {e['dur']:.2f} с ({e['kind']}, статус {e['status']})" for e in r["exceeded"]]
+            if r["open"]:
+                out.append((None, f"{label}: без ответа в срезе лога {len(r['open'])} (конец среза неотличим от зависания)"))
+            if not over:
+                out.append((None, f"{label}: запросов {r['checked']}, наибольший {r['max']:.2f} с" if r["checked"]
+                            else f"{label}: подходящих запросов в логе нет"))
+        for e in (x for x in events if x.get("budget") == key):
+            seen = True
+            if e.get("exceeded"):
+                over.append(f"{e.get('what', '?')} {e.get('elapsed', 0):.2f} с" + (f", доказательства {e['evidence']}" if e.get("evidence") else ""))
+        if over:
+            out.append(("wrong" if fail else None, f"{label}: превышен: " + "; ".join(over)))
+            if b["flow"]:
+                taken.add(b["flow"])
+        elif not seen:
+            why = {"feedback": "нужен Measure: video и измеритель кадров (в ядре его пока нет)",
+                   "settle": "ожидание успокоения в подготовке не запускалось",
+                   "request": "лога эпизода нет"}[b["metric"]]
+            out.append(("partial" if fail else None, f"{label}: не измерено ({why})"))
+    return out, taken
 
 
 def bare(route):
@@ -408,7 +470,14 @@ def verify_attempt(ep, it, agent, cache, marks=None, run=None, opts=None):
         for st, note in fn(it, ep):
             statuses.append(st)
             notes.append(note)
-    for st, txt in check_clauses(ep, it["clauses"], run, cache):
+    bud, taken = budget_checks(ep, it, run)
+    for st, note in bud:
+        if st:
+            statuses.append(st)
+        notes.append(note)
+    # ветви Flow: их условия проверяются, только если ветвь сработала
+    clauses = list(it["clauses"]) + [c for name in sorted(taken) for c in (it.get("flows") or {}).get(name, {}).get("expect", [])]
+    for st, txt in check_clauses(ep, clauses, run, cache):
         statuses.append(st)
         notes.append(txt)
     if not statuses:
@@ -430,8 +499,8 @@ def verify_attempt(ep, it, agent, cache, marks=None, run=None, opts=None):
 
 def item_final(results):
     """Итог пункта по итогам попыток."""
-    if not results or all(r == "не выполнено" for r in results):
-        return "не выполнено"
+    if not results or all(r in ("не выполнено", "аномалия среды") for r in results):
+        return "аномалия среды" if "аномалия среды" in results else "не выполнено"
     ok, bad = results.count("подтверждено"), results.count("fail по правилам")
     if ok and not bad:
         return "принято"
@@ -477,8 +546,13 @@ def verify_run(run, task, write=True, opts=None):
         for v in rows.get(iid, [None]):
             ep_id = (v or {}).get("ep", iid)
             res, notes = verify_attempt(eps.get(ep_id, []), it, v["result"] if v else None, cache, run=run, opts=opts)
+            if v and v.get("outcome") == budget.ANOMALY and res == "не выполнено":
+                res, notes = "аномалия среды", [(v.get("note") or "")[:300]]   # среда, не приложение: вердикта по МП нет
             atts.append((ep_id, v["result"] if v else "-", res, notes))
-        out[iid] = {"name": it["name"], "final": item_final([a[2] for a in atts]), "attempts": atts}
+        results = [a[2] for a in atts]
+        out[iid] = {"name": it["name"], "final": item_final(results), "attempts": atts}
+        if out[iid]["final"] == "принято" and results[0] != "подтверждено":
+            out[iid]["flaky"] = results.index("подтверждено") + 1   # принято только с этой попытки
     save_cache(run, cache, before)
     if write:
         write_md(run, task, out)
@@ -512,8 +586,10 @@ def summary_line(res):
     cnt = {}
     for iid, r in res.items():
         cnt.setdefault(r["final"], []).append(iid)
-    order = ("принято", "дефект", "поведение не из задания", "не решено", "не выполнено")
-    return "; ".join(f"{k}: {', '.join(cnt[k])}" for k in order if k in cnt)
+    order = ("принято", "дефект", "поведение не из задания", "не решено", "аномалия среды", "не выполнено")
+    line = "; ".join(f"{k}: {', '.join(cnt[k])}" for k in order if k in cnt)
+    flaky = [f"{iid} (с попытки {r['flaky']})" for iid, r in res.items() if r.get("flaky")]
+    return line + (f"; нестабильно: {', '.join(flaky)}" if flaky else "")
 
 
 def write_md(run, task, res):

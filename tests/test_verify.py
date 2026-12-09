@@ -400,5 +400,136 @@ class FillClauseTest(unittest.TestCase):
         good = [self.fill_step("ok")]
         self.assertEqual(verify.verify_attempt(good, item("введено «аспирин» в «Поиск»"), "pass", {})[0], "подтверждено")
 
+
+def req_line(t, phase, method="PUT", path="/api/v2/cart", status=None):
+    st = status if status is not None else "null"
+    return (f"12-09 {t} I/flutter ( 4600): [http-{phase}] | {t[:8]} {t[9:12]}ms | {method} https://x.example{path} "
+            f"RequestId: null Status: {st} ErrorType: null")
+
+
+class BudgetChecks(CleanReg):
+    """Бюджеты и ветви Flow в сверке: превышение по логу эпизода и по событиям ожиданий подготовки."""
+    TASK = """# Задание
+
+## Общее
+Заметки.
+Budget: request PUT /api/v2/cart <= 3s on exceed: capture, fail
+
+## Пункт 1: запись
+Сделать.
+Budget: request PUT /api/v2/cart <= 3s on exceed: {actions}
+Check: человек: смотреть
+
+## Flow slow
+Expect: человек: проверить ветвь
+"""
+
+    def run_item(self, actions="capture, fail", log=None, steps=()):
+        run, task = make_run([], [], self.TASK.replace("{actions}", actions))
+        item_ = verify.parse_task(task)["1"]
+        ep = numbered(probe("ok"), *steps)
+        if log is not None:
+            (run / "shots").mkdir()
+            (run / "shots" / "1_final.log").write_text(log)
+            ep.append({"step": "1.9", "tool": "final_log", "args": {}, "out": "", "rc": 0, "log": "shots/1_final.log"})
+        return verify.verify_attempt(ep, item_, "pass", {}, run=run)
+
+    def test_parse_task_directives_flows_and_aliases(self):
+        run, task = make_run([], [], self.TASK.replace("{actions}", "flow slow"))
+        it = verify.parse_task(task)["1"]
+        self.assertEqual(it["clauses"], ["человек: смотреть"])
+        self.assertNotIn("Budget", it["body"])
+        self.assertEqual(it["directives"]["budgets"]["request PUT /api/v2/cart"]["flow"], "slow")
+        self.assertEqual(it["flows"]["slow"]["expect"], ["человек: проверить ветвь"])
+
+    def test_exceeded_with_fail_is_wrong(self):
+        log = req_line("14:00:00.000", "request") + "\n" + req_line("14:00:04.500", "response", status=200)
+        res, notes = self.run_item(log=log)
+        self.assertEqual(res, "fail по правилам")
+        self.assertTrue(any("превышен" in n and "4.50" in n for n in notes), notes)
+
+    def test_within_budget_does_not_change_result_and_is_noted(self):
+        log = req_line("14:00:00.000", "request") + "\n" + req_line("14:00:01.100", "response", status=200)
+        res, notes = self.run_item(log=log)
+        self.assertEqual(res, "частично")   # «человек:» в пункте; бюджет сам пункт не подтверждает и не заваливает
+        self.assertTrue(any("наибольший 1.10" in n for n in notes), notes)
+
+    def test_exceeded_without_fail_is_only_a_note(self):
+        log = req_line("14:00:00.000", "request") + "\n" + req_line("14:00:04.500", "response", status=200)
+        res, notes = self.run_item("capture", log=log)
+        self.assertEqual(res, "частично")
+        self.assertTrue(any("превышен" in n for n in notes))
+
+    def test_unanswered_request_is_noted_not_failed(self):
+        res, notes = self.run_item(log=req_line("14:00:00.000", "request"))
+        self.assertEqual(res, "частично")
+        self.assertTrue(any("без ответа" in n for n in notes), notes)
+
+    def test_error_end_counts_as_end(self):
+        log = req_line("14:00:00.000", "request") + "\n" + req_line("14:00:00.010", "error", status=500)
+        self.assertEqual(self.run_item(log=log)[0], "частично")
+
+    def test_flow_clauses_only_when_branch_taken(self):
+        slow = req_line("14:00:00.000", "request") + "\n" + req_line("14:00:25.000", "response", status=200)
+        fast = req_line("14:00:00.000", "request") + "\n" + req_line("14:00:01.000", "response", status=200)
+        res, notes = self.run_item("flow slow", log=slow)
+        self.assertEqual(res, "частично")
+        self.assertTrue(any("проверить ветвь" in n for n in notes), notes)
+        res, notes = self.run_item("flow slow", log=fast)
+        self.assertFalse(any("проверить ветвь" in n for n in notes), notes)
+
+    def test_no_log_with_fail_budget_is_partial_not_pass(self):
+        res, notes = self.run_item()
+        self.assertEqual(res, "частично")
+        self.assertTrue(any("не измерено" in n for n in notes))
+
+    def test_feedback_budget_is_not_measured(self):
+        for actions, note_only in (("fail", False), ("capture", True)):
+            run, task = make_run([], [], "# T\n\n## Пункт 1: x\nSees.\nBudget: feedback <= 1s on exceed: " + actions + "\n")
+            it = verify.parse_task(task)["1"]
+            res, notes = verify.verify_attempt(numbered(probe("ok")), it, "pass", {}, run=run)
+            self.assertEqual(res, "подтверждено" if note_only else "частично", (actions, notes))
+            self.assertTrue(any("не измерено" in n for n in notes))
+
+    def test_prep_wait_event_over_budget(self):
+        ev = {"what": "запись корзины", "budget": "settle", "elapsed": 4.2, "exceeded": True, "ok": True,
+              "evidence": "evidence/1.2_settle"}
+        run, task = make_run([], [], "# T\n\n## Пункт 1: x\nSees.\nBudget: settle <= 3s\n")
+        it = verify.parse_task(task)["1"]
+        prep = {"step": "1.2", "tool": "prep", "args": {}, "rc": 0, "out": "cart ok\nBUDGET " + json.dumps(ev, ensure_ascii=False)}
+        res, notes = verify.verify_attempt(numbered(probe("ok"), prep), it, "pass", {}, run=run)
+        self.assertEqual(res, "fail по правилам")
+        self.assertTrue(any("evidence/1.2_settle" in n for n in notes), notes)
+
+
+class AnomalyAndFlaky(CleanReg):
+    def verdicts(self, *rows):
+        run, task = make_run(numbered(probe("ok"), ep="1") + numbered(probe("ok"), ep="1-2"), list(rows), task_text(("1", "")))
+        return verify.verify_run(run, task, write=False)["1"]
+
+    def test_anomaly_attempt_and_item(self):
+        r = self.verdicts({"id": "1", "ep": "1", "result": "не выполнено агентом", "outcome": "anomaly", "note": "запись за 30 с"})
+        self.assertEqual((r["final"], r["attempts"][0][2]), ("аномалия среды", "аномалия среды"))
+        self.assertIn("запись за 30 с", r["attempts"][0][3][0])
+
+    def test_plain_not_performed_stays_not_performed(self):
+        r = self.verdicts({"id": "1", "ep": "1", "result": "не выполнено агентом"})
+        self.assertEqual(r["final"], "не выполнено")
+
+    def test_pass_on_retry_is_flaky(self):
+        r = self.verdicts({"id": "1", "ep": "1", "result": "не выполнено агентом", "outcome": "anomaly", "note": "x"},
+                          {"id": "1", "ep": "1-2", "result": "pass"})
+        self.assertEqual((r["final"], r.get("flaky")), ("принято", 2))
+        self.assertIn("нестабильно: 1 (с попытки 2)", verify.summary_line({"1": r}))
+
+    def test_pass_on_first_attempt_is_not_flaky(self):
+        r = self.verdicts({"id": "1", "ep": "1", "result": "pass"})
+        self.assertEqual((r["final"], r.get("flaky")), ("принято", None))
+
+    def test_summary_line_has_anomaly(self):
+        self.assertEqual(verify.summary_line({"1": {"final": "аномалия среды"}, "2": {"final": "принято"}}),
+                         "принято: 2; аномалия среды: 1")
+
+
 if __name__ == "__main__":
     unittest.main()

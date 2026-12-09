@@ -64,7 +64,7 @@ HERE = Path(__file__).resolve().parent
 CORE = HERE.parent
 EMU = CORE / "emu"
 sys.path.insert(0, str(CORE))
-from tapverdict import config, plugins, verify, video  # noqa: E402
+from tapverdict import budget, config, plugins, verify, video  # noqa: E402
 from tapverdict.ollama import CHAT as OLLAMA_CHAT, ask as ask_vlm, img_b64  # noqa: E402
 from tapverdict.plugins import REG  # noqa: E402
 
@@ -154,16 +154,20 @@ def all_tools():
 
 def parse_task(path):
     """Разделы «## Общее» и «## Пункт <id>: <название>». Строка «Агент: не выполняет» - пропуск."""
-    text = Path(path).read_text()
+    text = budget.canonical(Path(path).read_text())
     title = re.search(r"^# (.+)$", text, re.M).group(1).strip()
-    common = ""
+    common, common_dirs = "", {"budgets": {}, "errors": []}
+    flows = budget.parse_flows(text)
     items = []
     for block in re.split(r"^## ", text, flags=re.M)[1:]:
         head, _, body = block.partition("\n")
         if head.startswith("Общее"):
-            common = body.strip()
+            common, common_dirs = budget.split_text(body)
+            common = common.strip()
         m = re.match(r"Пункт (\w+):\s*(.+)", head)
         if m:
+            body, own = budget.split_text(body)
+            dirs = budget.merge(common_dirs, own)
             # строка «Сверка:» - для verify.py, модели не показывается (вердикт и сверка независимы)
             prep = [c.strip() for x in body.splitlines() if x.startswith("Подготовка пункта:")
                     for c in x.split(":", 1)[1].split(";") if c.strip()]
@@ -181,7 +185,8 @@ def parse_task(path):
             items.append({"id": m.group(1), "name": m.group(2).strip(), "body": body.strip(),
                           "skip": skip.group(1).strip() if skip else None,
                           "looks": re.findall(r"look:\s*«([^»]+)»", body), "prep": prep,
-                          "inputs": inputs, "prep_inputs": prep_inputs, "input_errors": bad})
+                          "inputs": inputs, "prep_inputs": prep_inputs, "input_errors": bad,
+                          "directives": dirs, "flows": flows, "directive_errors": budget.validate(dirs, flows)})
     return title, common, items
 
 
@@ -197,6 +202,8 @@ class Runner:
         self.last_nav = []
         self.entries = {}          # записи «Ввод:» текущего пункта: ключ - текст записи
         self.operator_missed = False
+        self.anomaly = False       # подготовка пункта упала с «anomaly:» (среда, не приложение)
+        self.evidence_dir = out / "evidence"   # наборы доказательств при превышении бюджета (budget.Evidence)
         # после шагов подготовки (prep.py) и действий плагинов на устройстве может остаться изменённое состояние: пока
         # их не было, prep.py --restore между эпизодами - пустой запуск (python + плагины, ~секунда)
         self.dirty = True
@@ -431,6 +438,7 @@ class Runner:
                 sid, _txt = self.step("prep", {"cmd": c, "by": "обвязка"}, rc, out)
                 sids.append(sid)
                 if rc != 0:
+                    self.anomaly = self.anomaly or "prep FAIL: anomaly:" in out
                     return False, f"подготовка пункта: «{c}» не выполнено: {out[-200:]}", sids
                 lines.append(f"[шаг {sid}] {c} - выполнено")
                 continue
@@ -496,12 +504,13 @@ class Runner:
         tmp.unlink(missing_ok=True)
         return rc if m else 1, out
 
-    def final_state(self, clauses):
-        """Состояние после вердикта модели - по нему сверяются условия экрана и лога."""
+    def final_state(self, clauses, log=False):
+        """Состояние после вердикта модели - по нему сверяются условия экрана и лога. log - лог нужен и без условий
+        (бюджеты request сверяются по нему)."""
         if verify.needs_screen(clauses):
             rc, out = self.snapshot("final")
             self.step("final", {"by": "обвязка"}, rc, out)
-        if verify.needs_log(clauses):
+        if log or verify.needs_log(clauses):
             rc, out = self.lib("log.sh", "since", f"ep{self.ep}", "--all", "--full", "--max", "20000", timeout=90)
             path = self.out / "shots" / f"{self.ep}_final.log"
             path.parent.mkdir(exist_ok=True)
@@ -652,6 +661,10 @@ def episode(run, common, item, a, ep_id):
     run.looks = item["looks"]
     run.entries = {e["key"]: e for e in item.get("inputs", [])}
     run.operator_missed = False
+    run.anomaly = False
+    # бюджеты и каталог доказательств - в окружение шагов подготовки (prep.py читает их в prep.wait_until)
+    run.env["TAPVERDICT_DIRECTIVES"] = json.dumps(item.get("directives") or {}, ensure_ascii=False)
+    run.env["TAPVERDICT_EVIDENCE"] = str(run.evidence_dir)
     tools = tools_for(item)
     _, reset_out = run.reset()
     usage = {"prompt": 0, "out": 0, "turns": 0}
@@ -660,7 +673,8 @@ def episode(run, common, item, a, ep_id):
     if item.get("prep"):
         ok, ptxt, prep_sids = run.item_prep(item["prep"])
         if not ok:
-            return {"result": "не выполнено агентом", "evidence": [], "note": ptxt, "check": "обвязка"}, usage
+            return {"result": "не выполнено агентом", "evidence": [], "note": ptxt, "check": "обвязка",
+                    **({"outcome": budget.ANOMALY} if run.anomaly else {})}, usage
         state += f"\n\nПодготовка пункта (сделала обвязка, повторять не нужно):\n{ptxt}"
     user = f"Общее:\n{common}\n\nПункт {item['id']}: {item['name']}\n{item['body']}\n\n{state}"
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
@@ -793,6 +807,8 @@ def preflight(run, items, operator):
         r = []
         if it.get("input_errors"):
             r.append("не разобрана строка ввода: " + "; ".join(it["input_errors"]))
+        if it.get("directive_errors"):
+            r.append("директивы задания: " + "; ".join(it["directive_errors"]))
         if not operator and any(e["operator"] for e in ents):
             r.append("нужен оператор для передачи значения: запустите с --operator")
         bad = [e["value"] for e in ents if e["mode"] == "keys" and e["value"] and not e["value"].isascii()]
@@ -848,7 +864,7 @@ def main():
     if a.dry:
         print(f"{title}: {len(items)} пунктов; Общее {len(common)} симв.")
         for i in items:
-            state = f"пропуск: {i['skip']}" if i["skip"] is not None else f"{len(i['body'])} симв., look: {i['looks']}, подготовка: {i['prep']}, ввод: {[e['key'] for e in i['inputs']]}" + (f", ОШИБКИ ввода: {i['input_errors']}" if i["input_errors"] else "")
+            state = f"пропуск: {i['skip']}" if i["skip"] is not None else f"{len(i['body'])} симв., look: {i['looks']}, подготовка: {i['prep']}, ввод: {[e['key'] for e in i['inputs']]}" + (f", ОШИБКИ ввода: {i['input_errors']}" if i["input_errors"] else "") + (f", бюджеты: {sorted(i['directives']['budgets'])}" if i["directives"]["budgets"] else "") + (f", ОШИБКИ директив: {i['directive_errors']}" if i["directive_errors"] else "")
             print(f"  {i['id']} {i['name']} - {state}")
         return
     out = Path(cfg.runs_dir) / time.strftime("%Y-%m-%d_%H%M%S")
@@ -885,14 +901,20 @@ def main():
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 print(f"{row['id']}: {row['result']} ({row['note'][:150]})")
                 continue
-            for attempt in range(1, (a.repeat or a.retries + 1) + 1):
+            dirs = it.get("directives") or {}
+            retries = dirs.get("retries", a.retries)     # «Retries: N» в задании заменяет --retries
+            # лог эпизода нужен и без условий «Сверки»: по нему сверяются бюджеты request; экран и лог ветвей Flow - на случай, что ветвь сработает
+            need_log = any(b["metric"] == "request" for b in dirs.get("budgets", {}).values())
+            state_clauses = clauses.get(it["id"], []) + [c for f in it.get("flows", {}).values() for c in f["expect"]]
+            for attempt in range(1, (a.repeat or retries + 1) + 1):
                 ep_id = it["id"] if attempt == 1 else f"{it['id']}-{attempt}"
                 t0 = time.time()
-                rec = video.Recorder(run.sh, EMU / "session.sh", out, ep_id) if a.video else contextlib.nullcontext()
+                record = a.video or dirs.get("measure") == "video"
+                rec = video.Recorder(run.sh, EMU / "session.sh", out, ep_id) if record else contextlib.nullcontext()
                 with rec:
                     v, usage = episode(run, common, it, a, ep_id)
                     if v["result"] != "не выполнено агентом":
-                        run.final_state(clauses.get(it["id"], []))
+                        run.final_state(state_clauses, log=need_log)
                 row = {"id": it["id"], "ep": ep_id, "attempt": attempt, "name": it["name"], **v, **usage,
                        "sec": round(time.time() - t0)}
                 rows.append(row)
@@ -902,6 +924,9 @@ def main():
                 print(f"{ep_id}: агент {row['result']} ({row.get('check', '-')}, {row.get('sec', 0)} с); "
                       f"правила {res['attempts'][-1][2]}; итог {res['final']}. {row.get('note', '')[:120]}")
                 if v.get("no_retry"):
+                    break
+                # аномалия среды повторяется только по явной директиве «Retries:» пункта (или «## Общее»); --retries её не повторяет
+                if v.get("outcome") == budget.ANOMALY and "retries" not in dirs:
                     break
                 fin = res["final"]
                 # повтор: пункт не решён и ещё может решиться (после «fail» - воспроизвести, конфликт - стоп)

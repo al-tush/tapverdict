@@ -918,5 +918,122 @@ class SpeedUps(Base):
         self.assertEqual(self.runner().snapshot("final")[0], 1)
         self.assertEqual(list(self.tmp.glob(".*.ui.json")), [])
 
+
+class DirectiveTask(unittest.TestCase):
+    """Директивы бюджетов в задании: разбор, наследование из «## Общее», синонимы ключей, ветви Flow, ошибки."""
+
+    def setUp(self):
+        self.path = helpers.tmpdir() / "t.md"
+        self.path.write_text("""# Demo
+
+## Общее
+Shared notes.
+Budget: feedback <= 1s on exceed: capture, fail
+Budget: request PUT /api/v2/cart <= 3s on exceed: capture
+Retries: 0
+
+## Пункт 1: slow write
+Setup: network off
+Input: «aspirin» → «Поиск»
+Open it. Budget: not a directive here.
+Budget: request PUT /api/v2/cart <= 25s on exceed: flow slow
+Retries: 2
+Check: на экране «A»
+
+## Пункт 2: plain
+Just look.
+
+## Пункт 3: broken
+Budget: request PUT /api/v2/cart <= 5s on exceed: flow nowhere
+Budget: feedback < 1s
+
+## Flow slow
+Capture: shot, log
+Expect: на экране «B»
+""")
+
+    def items(self):
+        return {i["id"]: i for i in agent.parse_task(self.path)[2]}
+
+    def test_directive_lines_hidden_from_model_and_common(self):
+        title, common, items = agent.parse_task(self.path)
+        self.assertEqual(common, "Shared notes.")
+        for it in items:
+            self.assertNotIn("Budget:", it["body"].replace("Budget: not a directive here.", ""))
+            self.assertNotIn("Retries", it["body"])
+
+    def test_item_inherits_common_and_replaces_by_key(self):
+        one, two = self.items()["1"], self.items()["2"]
+        self.assertEqual(one["directives"]["budgets"]["request PUT /api/v2/cart"]["limit"], 25.0)
+        self.assertEqual(one["directives"]["budgets"]["feedback"]["limit"], 1.0)
+        self.assertEqual(two["directives"]["budgets"]["request PUT /api/v2/cart"]["limit"], 3.0)
+        self.assertEqual((one["directives"]["retries"], two["directives"]["retries"]), (2, 0))
+
+    def test_aliases_work_like_russian_keys(self):
+        one = self.items()["1"]
+        self.assertEqual(one["prep"], ["network off"])
+        self.assertEqual([e["key"] for e in one["inputs"]], ["«aspirin» → «Поиск»"])
+        self.assertNotIn("Check:", one["body"])
+
+    def test_flows_are_not_items(self):
+        _, _, items = agent.parse_task(self.path)
+        self.assertEqual([i["id"] for i in items], ["1", "2", "3"])
+        self.assertEqual(self.items()["1"]["flows"]["slow"], {"capture": ["shot", "log"], "expect": ["на экране «B»"], "errors": []})
+
+    def test_errors_per_item(self):
+        items = self.items()
+        self.assertEqual(items["1"]["directive_errors"], [])
+        self.assertEqual(len(items["3"]["directive_errors"]), 2, items["3"]["directive_errors"])
+
+    def test_dry_run_lists_budgets_and_errors(self):
+        r = subprocess.run([sys.executable, str(Path(agent.__file__)), "--task", str(self.path), "--dry"], capture_output=True,
+                           text=True, timeout=60, env=dict(os.environ, CHECK_APP_DIR=str(ADAPTER)))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("бюджеты: ['feedback', 'request PUT /api/v2/cart']", r.stdout)
+        self.assertIn("ОШИБКИ директив", r.stdout)
+
+
+class BudgetInRun(Base):
+    def test_directive_errors_block_item_before_episodes(self):
+        bad = item(id="3", inputs=[], prep_inputs=[], input_errors=[], directive_errors=["Budget: не разобрано 'x'"])
+        blocked = agent.preflight(self.runner(), [bad, item(id="4", inputs=[], prep_inputs=[], input_errors=[], directive_errors=[])], False)
+        self.assertEqual([it["id"] for it, _ in blocked], ["3"])
+        self.assertIn("директивы задания", blocked[0][1])
+
+    def test_directives_and_evidence_dir_go_to_prep_environment(self):
+        run = self.runner()
+        dirs = {"budgets": {"settle": {"key": "settle", "limit": 3.0}}, "abort": 40.0}
+        self.episode(says(verdict()), it=item(prep=["network off"], directives=dirs), run=run)
+        self.assertEqual(json.loads(run.env["TAPVERDICT_DIRECTIVES"]), dirs)
+        self.assertEqual(run.env["TAPVERDICT_EVIDENCE"], str(self.tmp / "evidence"))
+
+    def test_anomaly_in_prep_marks_outcome_without_model(self):
+        self.dev.fail = {"prep.py --item": (1, "cart\nprep FAIL: anomaly: запись корзины: за 30.0 с")}
+        v, usage, _ = self.episode(says(verdict()), it=item(prep=["cart asc=1"]))
+        self.assertEqual((v["result"], v["outcome"], usage["turns"]), ("не выполнено агентом", "anomaly", 0))
+
+    def test_ordinary_prep_failure_is_not_anomaly(self):
+        self.dev.fail = {"prep.py --item": (1, "prep FAIL: нет вкладки")}
+        v, _, _ = self.episode(says(verdict()), it=item(prep=["cart asc=1"]))
+        self.assertNotIn("outcome", v)
+
+    def test_anomaly_flag_resets_between_episodes(self):
+        run = self.runner()
+        self.dev.fail = {"prep.py --item": (1, "prep FAIL: anomaly: x")}
+        self.episode(says(verdict()), it=item(prep=["cart asc=1"]), run=run)
+        self.dev.fail = {"prep.py --item": (1, "prep FAIL: other")}
+        v, _, _ = self.episode(says(verdict()), it=item(prep=["cart asc=1"]), run=run)
+        self.assertNotIn("outcome", v)
+
+    def test_final_state_takes_log_for_budgets_without_conditions(self):
+        run = self.runner()
+        run.final_state([])
+        self.assertEqual(self.dev.count("log.sh since ep1 --all --full"), 0)
+        run.final_state([], log=True)
+        self.assertEqual(self.dev.count("log.sh since ep1 --all --full"), 1)
+        self.assertEqual([s["tool"] for s in self.steps()], ["final_log"])
+        self.assertTrue((self.tmp / "shots" / "1_final.log").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
