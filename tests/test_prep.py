@@ -374,6 +374,30 @@ class WaitUntil(Base):
         self.assertEqual(self.event(out)["budget"], key)
         self.assertTrue((self.ev / "1.2_request_PUT_api_v2_cart").is_dir())
 
+    def test_abort_without_budget_still_takes_evidence(self):
+        self.env({"TAPVERDICT_DIRECTIVES": "{}"})
+        e, out = self.wait(lambda: False, abort=5)
+        self.assertIsInstance(e, prep.Anomaly)
+        self.assertEqual(self.event(out)["evidence"], "evidence/1.2_settle_abort")
+        meta = json.loads((self.ev / "1.2_settle_abort" / "meta.json").read_text())
+        self.assertEqual((meta["abort"], meta["what"]), (5, "state"))
+
+    def test_abort_without_evidence_dir_takes_nothing(self):
+        self.env({"TAPVERDICT_DIRECTIVES": "{}"})
+        with mock.patch.dict(os.environ):
+            os.environ.pop("TAPVERDICT_EVIDENCE")
+            e, out = self.wait(lambda: False, abort=5)
+        self.assertIsNone(self.event(out)["evidence"])
+        self.assertFalse(self.ev.exists())
+
+    def test_pattern_budget_matches_concrete_request_key(self):
+        dirs = {"budgets": {"request * /api/*/cart": {"key": "request * /api/*/cart", "metric": "request", "method": "*",
+                                                       "path": "/api/*/cart", "limit": 1.0, "actions": ["capture"], "flow": None}}}
+        self.env({"TAPVERDICT_DIRECTIVES": json.dumps(dirs)})
+        w, out = self.wait(lambda: prep.time.now >= 2, key="request PUT /api/v2/cart")
+        self.assertTrue(w.exceeded)
+        self.assertEqual(self.event(out)["budget"], "request * /api/*/cart")
+
     def test_plugin_wait_that_never_ends_fails_item_as_anomaly(self):
         code, out = self.main("--item", "stuck")
         self.assertEqual(code, 1)

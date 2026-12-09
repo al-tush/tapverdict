@@ -74,6 +74,16 @@ class Directives(unittest.TestCase):
         self.assertEqual(m["budgets"]["request PUT /a"]["limit"], 25.0)
         self.assertEqual((m["retries"], m["measure"]), (2, "default"))
 
+    def test_find_budget_exact_pattern_and_none(self):
+        _, d = self.parse("Budget: request * /api/*/cart <= 3s\nBudget: request GET /x <= 1s\nBudget: settle <= 5s")
+        b = d["budgets"]
+        self.assertEqual(budget.find_budget(b, "settle")["limit"], 5.0)
+        self.assertEqual(budget.find_budget(b, "request PUT /api/v2/cart")["key"], "request * /api/*/cart")
+        self.assertEqual(budget.find_budget(b, "request GET /x")["limit"], 1.0)
+        self.assertIsNone(budget.find_budget(b, "request PUT /x"))
+        self.assertIsNone(budget.find_budget(b, "feedback"))
+        self.assertIsNone(budget.find_budget(b, "request broken"))
+
     def test_aliases_to_russian_keys(self):
         text = "Setup: cart asc=1\nCheck: на экране «A»\nInput: «x» → «Поиск»\nSetupX: no\n  Setup: indented"
         self.assertEqual(budget.canonical(text).splitlines(),

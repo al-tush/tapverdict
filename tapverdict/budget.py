@@ -112,6 +112,20 @@ def parse_directives(found):
     return d
 
 
+def find_budget(budgets, key):
+    """Бюджет по ключу; для «request <METHOD> <путь>» - и по шаблону: бюджет `request * /api/*/cart` подходит к запросу
+    `request PUT /api/v2/cart`. None - бюджета нет."""
+    if key in budgets:
+        return budgets[key]
+    if key.startswith("request "):
+        parts = key.split(" ", 2)
+        if len(parts) == 3:
+            for b in budgets.values():
+                if b["metric"] == "request" and b["method"] in ("*", parts[1]) and fnmatch.fnmatchcase(parts[2], b["path"]):
+                    return b
+    return None
+
+
 def merge(common, item):
     """Директивы пункта поверх «## Общее»: одноимённая директива пункта заменяет общую целиком, бюджеты - по ключу метрики."""
     out = {k: v for k, v in common.items() if k not in ("budgets", "errors")}

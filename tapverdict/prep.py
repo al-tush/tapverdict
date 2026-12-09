@@ -143,25 +143,33 @@ def wait_until(cond, what, abort, key="settle"):
     """Ждать состояния cond() (истинное значение возвращается) с бюджетом `key` из директив пункта и пределом abort (секунд; «Abort:»
     задания заменяет значение адаптера). Бюджет превышен - набор доказательств (снимок, дамп, лог с начала ожидания) и строка
     «BUDGET {json}» для verify.py; ожидание продолжается. Предел вышел - Anomaly (не дефект приложения). Ключ бюджета: settle или
-    «request <METHOD> <путь>»."""
+    «request <METHOD> <путь>» (бюджет с шаблоном, например `request * /api/*/cart`, подходит к конкретному запросу). Предел вышел без
+    набора доказательств (бюджета нет или в нём нет capture) - набор снимается всё равно: отказ без состояния для разбора бесполезен."""
     d = directives()
-    b = (d.get("budgets") or {}).get(key)
+    b = budget.find_budget(d.get("budgets") or {}, key)
+    bkey = b["key"] if b else key
     limit = d.get("abort", abort)
     since = sh("date", "+%m-%d %H:%M:%S.000")
     evidence = {}
 
-    def over(elapsed):
-        if not b or "capture" not in b["actions"] or not os.environ.get("TAPVERDICT_EVIDENCE"):
+    def take(elapsed, suffix, meta):
+        if not os.environ.get("TAPVERDICT_EVIDENCE"):
             return
-        name = f"{os.environ.get('EMU_STEP') or 'prep'}_{re.sub(r'[^A-Za-z0-9]+', '_', key)}"
+        name = f"{os.environ.get('EMU_STEP') or 'prep'}_{re.sub(r'[^A-Za-z0-9]+', '_', key)}{suffix}"
         path = budget.Evidence(os.environ["TAPVERDICT_EVIDENCE"]).capture(
             name, _evidence_parts(since), d.get("capture") or budget.PARTS,
-            {"budget": key, "limit": b["limit"], "at": round(elapsed, 2), "what": what, "device_since": since})
+            {**meta, "at": round(elapsed, 2), "what": what, "device_since": since})
         evidence["path"] = os.path.join("evidence", path.name) if path else "лимит наборов исчерпан"
 
+    def over(elapsed):
+        if b and "capture" in b["actions"]:
+            take(elapsed, "", {"budget": bkey, "limit": b["limit"]})
+
     w = budget.wait_until(cond, what, limit, b["limit"] if b else None, over, clock=time.monotonic, sleep=time.sleep)
+    if not w.ok and "path" not in evidence:
+        take(w.elapsed, "_abort", {"abort": limit})
     if w.exceeded or not w.ok:
-        say("BUDGET " + json.dumps(w.record(budget=key, limit=b["limit"] if b else None, flow=b["flow"] if b else None,
+        say("BUDGET " + json.dumps(w.record(budget=bkey, limit=b["limit"] if b else None, flow=b["flow"] if b else None,
                                             evidence=evidence.get("path")), ensure_ascii=False))
     if not w.ok:
         raise Anomaly(f"anomaly: {what}: за {w.elapsed:.1f} с (предел {limit:g} с) состояние не наступило")
