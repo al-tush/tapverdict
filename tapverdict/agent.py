@@ -131,6 +131,25 @@ def parse_task(path):
     return title, common, items
 
 
+BROKEN_AFTER = 2  # столько одинаковых сбоев подготовки подряд - и пункты с тем же началом не запускаются
+
+
+def note_prep(broken, cmds, failed):
+    """Учесть подготовку эпизода: failed - начало списка cmds до несработавшего шага или None."""
+    for i in range(len(cmds)):
+        prefix = tuple(cmds[:i + 1])
+        if prefix == failed:
+            broken[prefix] = broken.get(prefix, 0) + 1
+            return
+        broken.pop(prefix, None)
+
+
+def broken_prep(broken, cmds):
+    """Начало подготовки пункта, которое заведомо не выполняется, или None."""
+    return next((tuple(cmds[:i + 1]) for i in range(len(cmds))
+                 if broken.get(tuple(cmds[:i + 1]), 0) >= BROKEN_AFTER), None)
+
+
 class Runner:
     def __init__(self, a, out):
         self.a, self.out = a, out
@@ -284,17 +303,21 @@ class Runner:
     def item_prep(self, cmds):
         """«Подготовка пункта:» - ui-действия обвязки до модели. (ok, текст для модели, [шаги])."""
         lines, sids = [], []
-        for c in cmds:
+        self.prep_failed = None
+        for i, c in enumerate(cmds):
+            prefix = tuple(cmds[:i + 1])
             if not c.startswith("ui "):
                 rc, out = self.lib("session.sh", "run", "prep.py", "--item", c, timeout=300)
                 sid, _txt = self.step("prep", {"cmd": c, "by": "обвязка"}, rc, out)
                 sids.append(sid)
                 if rc != 0:
+                    self.prep_failed = prefix
                     return False, f"подготовка пункта: «{c}» не выполнено: {out[-200:]}", sids
                 lines.append(f"[шаг {sid}] {c} - выполнено")
                 continue
             m = PREP_RE.match(c)
             if not m:
+                self.prep_failed = prefix
                 return False, f"подготовка пункта: не разобрано «{c}»", sids
             act, arg, want = m.group(1), m.group(2).strip(), m.group(3)
             seen = []
@@ -306,6 +329,7 @@ class Runner:
                     break
                 time.sleep(2)
             else:
+                self.prep_failed = prefix
                 return False, f"подготовка пункта: ui {act} «{arg}» - нет перехода push {want} (шаги {', '.join(sids)})", sids
             lines.append(f"[шаг {sid}] ui {act} «{arg}» - выполнено" + (f", открыт экран {want}" if want else ""))
         return True, "\n".join(lines), sids
@@ -638,6 +662,7 @@ def main():
     if rc != 0:
         sys.exit(f"emu_session up: rc={rc}")
     rows = []
+    broken = {}  # начало подготовки -> сбоев подряд
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("прогон остановлен (SIGTERM)"))
     clauses = {k: v["clauses"] for k, v in verify.parse_task(a.task).items()}
     try:
@@ -657,10 +682,23 @@ def main():
                 continue
             for attempt in range(1, (a.repeat or a.retries + 1) + 1):
                 ep_id = it["id"] if attempt == 1 else f"{it['id']}-{attempt}"
+                dead = None if a.repeat else broken_prep(broken, it["prep"])
+                if dead:
+                    note = f"не запускался: подготовка «{'; '.join(dead)}» не выполнилась {BROKEN_AFTER} раза подряд"
+                    if attempt == 1:
+                        row = {"id": it["id"], "ep": it["id"], "name": it["name"], "result": "не выполнено агентом",
+                               "note": note, "evidence": []}
+                        rows.append(row)
+                        with (out / "verdicts.jsonl").open("a") as f:
+                            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    print(f"{ep_id}: {note}")
+                    break
+                run.prep_failed = None
                 t0 = time.time()
                 rec = video.Recorder(run.sh, EMU / "session.sh", out, ep_id) if a.video else contextlib.nullcontext()
                 with rec:
                     v, usage = episode(run, common, it, a, ep_id)
+                    note_prep(broken, it["prep"], run.prep_failed)
                     if v["result"] != "не выполнено агентом":
                         run.final_state(clauses.get(it["id"], []))
                 row = {"id": it["id"], "ep": ep_id, "attempt": attempt, "name": it["name"], **v, **usage,

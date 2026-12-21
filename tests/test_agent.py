@@ -397,6 +397,32 @@ class Preparation(Base):
         self.assertEqual((ok, sids), (False, []))
         self.assertIn("не разобрано", text)
 
+    def test_broken_prep_is_counted_in_a_row_and_reset_by_success(self):
+        broken, cmds = {}, ["cart one", "mock a", "ui tap «Open»"]
+        agent.note_prep(broken, cmds, ("cart one",))
+        self.assertIsNone(agent.broken_prep(broken, cmds))
+        agent.note_prep(broken, cmds, None)
+        agent.note_prep(broken, cmds, ("cart one",))
+        self.assertIsNone(agent.broken_prep(broken, cmds))
+        agent.note_prep(broken, cmds, ("cart one",))
+        self.assertEqual(agent.broken_prep(broken, ["cart one", "mock b"]), ("cart one",))
+        self.assertIsNone(agent.broken_prep(broken, ["mock a"]))
+
+    def test_same_step_after_different_steps_is_not_shared(self):
+        broken = {}
+        for _ in range(2):
+            agent.note_prep(broken, ["mock a", "wait x"], ("mock a", "wait x"))
+        self.assertIsNone(agent.broken_prep(broken, ["mock b", "wait x"]))
+
+    def test_item_prep_reports_failed_prefix(self):
+        run = self.runner()
+        self.dev.fail = {"prep.py --item network off": (1, "prep FAIL")}
+        run.item_prep(["network on", "network off"])
+        self.assertEqual(run.prep_failed, ("network on", "network off"))
+        self.dev.fail = {}
+        run.item_prep(["network off"])
+        self.assertIsNone(run.prep_failed)
+
     def test_failed_prep_ends_episode_without_model(self):
         self.dev.fail = {"prep.py --item": (1, "prep FAIL")}
         v, usage, model = self.episode(says(verdict()), it=item(prep=["network off"]))
@@ -407,6 +433,23 @@ class Preparation(Base):
         v, _, model = self.episode(says(verdict("blocked", ["1.2"])), it=item(prep=["network off"]))
         self.assertIn("[шаг 1.2] network off - выполнено", model.seen[0][1]["content"])
         self.assertEqual(v["check"], "ok")
+
+
+class BrokenPreparation(Base):
+    def test_run_stops_restarting_after_two_identical_failures(self):
+        task = helpers.tmpdir() / "broken.md"
+        task.write_text("# Broken\n\n" + "".join(
+            f"## Пункт {n}: item {n}\nText.\nПодготовка пункта: network off\n\n" for n in range(1, 5)))
+        self.dev.fail = {"prep.py --item": (1, "prep FAIL: nope")}
+        runs, out = helpers.tmpdir() / "runs", io.StringIO()
+        argv = ["agent.py", "--task", str(task), "--retries", "1", "--keep-session", "--no-audit"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(config.load(), "runs_dir", str(runs)), \
+                mock.patch.object(agent.Runner, "sh", lambda _self, *a, **k: self.dev(*a, **k)), \
+                mock.patch.object(agent, "build_and_check", return_value=None), \
+                mock.patch.object(agent, "time", Clock()), contextlib.redirect_stdout(out):
+            agent.main()
+        self.assertEqual(self.dev.count("force-stop"), 2)
+        self.assertEqual(out.getvalue().count("не запускался"), 3)
 
 
 class RestoreAndSnapshots(Base):
